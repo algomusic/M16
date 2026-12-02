@@ -193,6 +193,7 @@ public:
 	*/
 	inline
 	int16_t next() {
+    if (isDC) return MAX_16;
     if (pulseWidthEnabled()) return renderPulseWidth();
     int32_t sampVal;
 
@@ -304,6 +305,7 @@ public:
    * this method a consistent wavetable-band pointer and phase increment.
    */
   inline int16_t nextUnlocked() {
+    if (isDC) return MAX_16;
     if (pulseWidthEnabled()) return renderPulseWidth(0, true);
     int32_t sampVal;
 
@@ -373,6 +375,7 @@ public:
    */
   inline
   int16_t next2() {
+    if (isDC) return MAX_16;
     if (pulseWidthEnabled()) return renderPulseWidth();
     int32_t sampVal;
     int idx;
@@ -1884,6 +1887,10 @@ public:
 			isNoise = val;
 		}
 
+  /** Return a constant positive full-scale sample from next(), next2(), and
+   * nextUnlocked() while enabled. Disable with setDC(false). */
+  inline void setDC(bool enabled = true) { isDC = enabled; }
+
   /** Set the per-oscillator seed used by generated noise and Perlin noise.
    * Equal seeds produce repeatable matching noise values; different seeds
    * produce different noise patterns.
@@ -2735,6 +2742,7 @@ private:
   bool allocated = false;
   int32_t prevSampVal = 0;
   bool isNoise = false;
+  bool isDC = false;
   uint32_t noiseSalt = 0x9E3779B9u;
   bool isCrackle = false;
   bool isSandH = false;
