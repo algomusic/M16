@@ -27,14 +27,65 @@
 class FX {
 
   private:
-    static uint16_t* softClipAtan1Table() {
-      static uint16_t table[1025] = {};
+    // Positive half of 38000 * atan(input * MAX_16_INV), sampled every 64.
+    // The output reaches 16-bit full scale at input 38272.
+    static const uint16_t* softClipAtanTable() {
+      static const uint16_t table[599] = {
+      0, 74, 148, 222, 296, 371, 445, 519, 593, 667, 742, 816, 890, 964, 1038, 1113,
+      1187, 1261, 1335, 1409, 1483, 1557, 1631, 1706, 1780, 1854, 1928, 2002, 2076, 2150, 2224, 2298,
+      2372, 2446, 2519, 2593, 2667, 2741, 2815, 2889, 2962, 3036, 3110, 3184, 3257, 3331, 3405, 3478,
+      3552, 3625, 3699, 3773, 3846, 3919, 3993, 4066, 4140, 4213, 4286, 4360, 4433, 4506, 4579, 4652,
+      4725, 4798, 4871, 4944, 5017, 5090, 5163, 5236, 5309, 5382, 5454, 5527, 5600, 5672, 5745, 5817,
+      5890, 5962, 6035, 6107, 6179, 6252, 6324, 6396, 6468, 6540, 6612, 6684, 6756, 6828, 6900, 6972,
+      7043, 7115, 7187, 7258, 7330, 7401, 7473, 7544, 7615, 7686, 7758, 7829, 7900, 7971, 8042, 8113,
+      8184, 8255, 8325, 8396, 8467, 8537, 8608, 8678, 8749, 8819, 8889, 8959, 9029, 9100, 9170, 9240,
+      9309, 9379, 9449, 9519, 9588, 9658, 9727, 9797, 9866, 9935, 10005, 10074, 10143, 10212, 10281, 10350,
+      10419, 10487, 10556, 10625, 10693, 10762, 10830, 10898, 10967, 11035, 11103, 11171, 11239, 11307, 11375, 11442,
+      11510, 11578, 11645, 11713, 11780, 11847, 11914, 11981, 12049, 12115, 12182, 12249, 12316, 12383, 12449, 12516,
+      12582, 12648, 12715, 12781, 12847, 12913, 12979, 13045, 13111, 13176, 13242, 13307, 13373, 13438, 13503, 13569,
+      13634, 13699, 13764, 13829, 13893, 13958, 14023, 14087, 14152, 14216, 14280, 14344, 14409, 14473, 14537, 14600,
+      14664, 14728, 14791, 14855, 14918, 14982, 15045, 15108, 15171, 15234, 15297, 15360, 15422, 15485, 15547, 15610,
+      15672, 15734, 15797, 15859, 15921, 15983, 16044, 16106, 16168, 16229, 16291, 16352, 16413, 16474, 16536, 16597,
+      16657, 16718, 16779, 16840, 16900, 16961, 17021, 17081, 17141, 17201, 17261, 17321, 17381, 17441, 17500, 17560,
+      17619, 17679, 17738, 17797, 17856, 17915, 17974, 18033, 18091, 18150, 18208, 18267, 18325, 18383, 18441, 18500,
+      18557, 18615, 18673, 18731, 18788, 18846, 18903, 18960, 19018, 19075, 19132, 19189, 19245, 19302, 19359, 19415,
+      19472, 19528, 19584, 19640, 19696, 19752, 19808, 19864, 19920, 19975, 20031, 20086, 20141, 20197, 20252, 20307,
+      20362, 20416, 20471, 20526, 20580, 20635, 20689, 20743, 20798, 20852, 20906, 20960, 21013, 21067, 21121, 21174,
+      21228, 21281, 21334, 21387, 21440, 21493, 21546, 21599, 21652, 21704, 21757, 21809, 21861, 21914, 21966, 22018,
+      22070, 22121, 22173, 22225, 22276, 22328, 22379, 22431, 22482, 22533, 22584, 22635, 22685, 22736, 22787, 22837,
+      22888, 22938, 22988, 23039, 23089, 23139, 23189, 23238, 23288, 23338, 23387, 23437, 23486, 23535, 23584, 23634,
+      23683, 23731, 23780, 23829, 23878, 23926, 23975, 24023, 24071, 24119, 24167, 24215, 24263, 24311, 24359, 24406,
+      24454, 24501, 24549, 24596, 24643, 24690, 24737, 24784, 24831, 24878, 24925, 24971, 25018, 25064, 25110, 25157,
+      25203, 25249, 25295, 25341, 25386, 25432, 25478, 25523, 25569, 25614, 25659, 25704, 25749, 25794, 25839, 25884,
+      25929, 25974, 26018, 26063, 26107, 26151, 26196, 26240, 26284, 26328, 26372, 26416, 26459, 26503, 26547, 26590,
+      26633, 26677, 26720, 26763, 26806, 26849, 26892, 26935, 26978, 27020, 27063, 27105, 27148, 27190, 27232, 27274,
+      27317, 27359, 27400, 27442, 27484, 27526, 27567, 27609, 27650, 27692, 27733, 27774, 27815, 27856, 27897, 27938,
+      27979, 28019, 28060, 28101, 28141, 28182, 28222, 28262, 28302, 28342, 28382, 28422, 28462, 28502, 28542, 28581,
+      28621, 28660, 28700, 28739, 28778, 28817, 28856, 28895, 28934, 28973, 29012, 29051, 29089, 29128, 29166, 29205,
+      29243, 29281, 29319, 29358, 29396, 29434, 29471, 29509, 29547, 29585, 29622, 29660, 29697, 29734, 29772, 29809,
+      29846, 29883, 29920, 29957, 29994, 30031, 30067, 30104, 30141, 30177, 30214, 30250, 30286, 30322, 30359, 30395,
+      30431, 30467, 30503, 30538, 30574, 30610, 30645, 30681, 30716, 30752, 30787, 30822, 30857, 30892, 30927, 30962,
+      30997, 31032, 31067, 31102, 31136, 31171, 31205, 31240, 31274, 31308, 31343, 31377, 31411, 31445, 31479, 31513,
+      31546, 31580, 31614, 31648, 31681, 31715, 31748, 31781, 31815, 31848, 31881, 31914, 31947, 31980, 32013, 32046,
+      32079, 32112, 32144, 32177, 32209, 32242, 32274, 32307, 32339, 32371, 32403, 32435, 32467, 32499, 32531, 32563,
+      32595, 32627, 32658, 32690, 32721, 32753, 32767,
+      };
       return table;
     }
 
-    static bool& softClipAtan1TableInitialized() {
-      static bool initialized = false;
-      return initialized;
+    static inline int16_t softClipAtanLookup(int32_t scaledInput) {
+      const bool negative = scaledInput < 0;
+      uint32_t magnitude = negative
+          ? (uint32_t)(-(int64_t)scaledInput) : (uint32_t)scaledInput;
+      if (magnitude >= 38272U)
+        return negative ? MIN_16 : MAX_16;
+
+      const uint16_t index = (uint16_t)(magnitude >> 6);
+      const int32_t fraction = (int32_t)(magnitude & 63U);
+      const uint16_t* table = softClipAtanTable();
+      const int32_t difference = (int32_t)table[index + 1] - table[index];
+      const int32_t output = table[index] + ((difference * fraction) >> 6);
+      return negative ? (int16_t)-output : (int16_t)output;
     }
 
   public:
@@ -214,6 +265,44 @@ class FX {
       return (int16_t)output;
     }
 
+    /** Broken parabolic saturator based on the Reaktor 5 Core Broken Par Sat.
+     * The center section is linear; the positive and negative parabolas
+     * saturate independently when symmetry is nonzero.
+     * @param sample_in Input sample, with 16-bit full scale at MAX_16.
+     * @param level Saturation level in normalized audio units (default 1.0).
+     * @param hardness 0 = broad parabolic curve, 1 = hard clipping.
+     * @param symmetry -1 = negative side only, 0 = symmetric, 1 = positive only.
+     * @return Shaped sample, clipped to the signed 16-bit audio range.
+     */
+    inline int16_t brokenParSat(int32_t sample_in, float level = 1.0f,
+                                float hardness = 0.5f, float symmetry = 0.0f) {
+      level = max(0.0f, level);
+      hardness = max(0.0f, min(1.0f, hardness));
+      symmetry = max(-1.0f, min(1.0f, symmetry));
+
+      const float sideLevel = level *
+          (sample_in >= 0 ? 1.0f + symmetry : 1.0f - symmetry);
+      if (sideLevel <= 0.0f) return 0;
+
+      const float input = abs((float)sample_in) * (1.0f / MAX_16);
+      const float linearEnd = sideLevel * hardness;
+      float output;
+      if (input <= linearEnd) {
+        output = input;
+      } else {
+        const float curveRange = sideLevel - linearEnd;
+        if (curveRange <= 0.0f || input - linearEnd >= 2.0f * curveRange) {
+          output = sideLevel;
+        } else {
+          const float x = input - linearEnd;
+          output = linearEnd + x * (1.0f - 0.25f * x / curveRange);
+        }
+      }
+
+      const int32_t shaped = (int32_t)(output * MAX_16 + 0.5f);
+      return (int16_t)clip16(sample_in < 0 ? -shaped : shaped);
+    }
+
     /** Soft Clipping (atan)
     * Distort sound based on input level and depth amount
     * Pass in a signal and depth amount.
@@ -222,57 +311,21 @@ class FX {
     * @param amount The degree of clipping to be applied - 1 to 400 is a reasonable range
     * From amount of 1.0 (neutral) upward to about 2.0 for some compression to
     * about 3.0 for mild drive, to about 4 - 6 for noticiable overdrive, to 7 - 10 for distortion
-    * Note: Uses atan() which is warm but can sound dull. See alternatives below.
+    * Uses a 1,198-byte read-only lookup table with linear interpolation.
     */
     inline
     int16_t softClipAtan(int32_t sample_in, float amount) {
-      int32_t samp = 38000 * atan(amount * (sample_in * (float)MAX_16_INV)); // 20831
-      return clip16(samp);
+      if (amount == 1.0f) return softClipAtanLookup(sample_in);
+      const float driven = (float)sample_in * amount;
+      if (driven != driven) return 0;
+      if (driven >= 38272.0f) return MAX_16;
+      if (driven <= -38272.0f) return MIN_16;
+      return softClipAtanLookup((int32_t)driven);
     }
 
-    /** Prepare the fast amount-1 atan clipper lookup table.
-     * Call once during setup, before audio starts. The table covers the input
-     * range 0-65536 with linear interpolation and reproduces the softClipAtan
-     * curve while avoiding atan() in the real-time sample path.
+    /** Compatibility method. The atan table is read-only and needs no setup.
      */
-    void initSoftClipAtan1Table() {
-      if (softClipAtan1TableInitialized()) return;
-      uint16_t* table = softClipAtan1Table();
-      for (uint32_t i = 0; i <= 1024; ++i) {
-        const int32_t input = (int32_t)(i << 6);
-        int32_t output = 38000 * atan(input * (float)MAX_16_INV);
-        output = max((int32_t)0, min((int32_t)32768, output));
-        table[i] = (uint16_t)output;
-      }
-      softClipAtan1TableInitialized() = true;
-    }
-
-    /** Fast lookup equivalent of softClipAtan(sample, 1.0f).
-     * Call initSoftClipAtan1Table() during setup before using this in audio.
-     */
-    inline int16_t softClipAtan1Fast(int32_t sample_in) {
-      if (!softClipAtan1TableInitialized())
-        return softClipAtan(sample_in, 1.0f);
-
-      const bool negative = sample_in < 0;
-      uint32_t magnitude = negative
-          ? (uint32_t)(-(int64_t)sample_in) : (uint32_t)sample_in;
-      if (magnitude > 65536U) magnitude = 65536U;
-      const uint16_t index = (uint16_t)(magnitude >> 6);
-      uint32_t outputMagnitude = softClipAtan1Table()[index];
-      if (index < 1024) {
-        const uint32_t fraction = magnitude & 63U;
-        const int32_t difference =
-            (int32_t)softClipAtan1Table()[index + 1] - outputMagnitude;
-        outputMagnitude += (uint32_t)((difference * (int32_t)fraction) >> 6);
-      }
-      if (negative) {
-        return outputMagnitude >= 32768U
-            ? MIN_16 : (int16_t)-(int32_t)outputMagnitude;
-      }
-      return outputMagnitude >= 32767U
-          ? MAX_16 : (int16_t)outputMagnitude;
-    }
+    void initSoftClipAtan1Table() {}
 
     /** Cubic Soft Clipping
     * Faster and brighter than atan soft clip.
@@ -302,6 +355,68 @@ class FX {
       float x2 = x * x;
       float out = x * (27.0f + x2) / (27.0f + 9.0f * x2);
       return clip16((int32_t)(out * MAX_16));
+    }
+
+    /** Asymetric Plinky-style saturation using the active sigmoid curve in tables.h.
+     * At amount 1.0 the signal is clean at three-quarter level. Increasing amount
+     * blends in the driven curve and raises its output toward full scale.
+     * Input is clamped to signed 16-bit range before applying drive.
+     * @param sample_in The next sample value.
+     * @param amount Saturation from 1.0 (clean, three-quarter level) to 8.0 (full drive). 
+     *    Values outside this range are clamped.
+     */
+    inline int16_t softClipAsym(int32_t sample_in, float amount = 1.0f) {
+      static const int16_t curve[257] = {
+      -16109, -16110, -16111, -16112, -16114, -16115, -16116, -16116,
+      -16117, -16118, -16119, -16119, -16120, -16120, -16120, -16120,
+      -16120, -16120, -16120, -16120, -16119, -16118, -16117, -16116,
+      -16115, -16113, -16112, -16110, -16108, -16105, -16102, -16099,
+      -16096, -16092, -16088, -16084, -16079, -16074, -16068, -16062,
+      -16056, -16049, -16041, -16033, -16024, -16014, -16004, -15993,
+      -15981, -15969, -15955, -15940, -15925, -15908, -15891, -15872,
+      -15851, -15830, -15807, -15782, -15756, -15728, -15698, -15666,
+      -15632, -15596, -15558, -15517, -15474, -15428, -15379, -15327,
+      -15272, -15213, -15151, -15085, -15015, -14941, -14862, -14778,
+      -14690, -14596, -14497, -14392, -14281, -14164, -14040, -13909,
+      -13771, -13626, -13472, -13311, -13140, -12961, -12773, -12575,
+      -12367, -12149, -11921, -11682, -11432, -11170, -10897, -10613,
+      -10316, -10007, -9687, -9354, -9009, -8651, -8282, -7900,
+      -7507, -7102, -6686, -6259, -5822, -5374, -4918, -4452,
+      -3979, -3498, -3011, -2518, -2020, -1518, -1014, -507,
+      0, 507, 1014, 1519, 2020, 2518, 3011, 3499,
+      3980, 4454, 4919, 5376, 5824, 6262, 6689, 7106,
+      7511, 7905, 8287, 8657, 9015, 9361, 9694, 10016,
+      10325, 10623, 10908, 11182, 11444, 11695, 11935, 12165,
+      12384, 12592, 12791, 12981, 13161, 13332, 13495, 13650,
+      13797, 13936, 14068, 14193, 14312, 14424, 14531, 14631,
+      14726, 14816, 14901, 14982, 15058, 15130, 15197, 15261,
+      15322, 15379, 15433, 15483, 15531, 15577, 15619, 15659,
+      15697, 15733, 15767, 15799, 15829, 15858, 15884, 15910,
+      15934, 15956, 15977, 15998, 16017, 16035, 16052, 16068,
+      16083, 16097, 16111, 16124, 16136, 16147, 16158, 16169,
+      16179, 16188, 16197, 16205, 16214, 16221, 16229, 16236,
+      16242, 16249, 16255, 16261, 16266, 16272, 16277, 16282,
+      16287, 16291, 16296, 16300, 16304, 16308, 16312, 16316,
+      16319, 16323, 16326, 16330, 16333, 16336, 16340, 16343,
+      16346, 16349, 16352, 16355, 16358, 16360, 16363, 16366,
+      16369,
+      };
+      const int32_t input = clip16(sample_in);
+      const int32_t dry = input * 3 / 4;
+      if (!(amount > 1.0f)) return (int16_t)dry;
+      if (amount > 8.0f) amount = 8.0f;
+      const float saturation = (amount - 1.0f) * (1.0f / 7.0f);
+
+      const int32_t driven = clip16((int32_t)(input * (1.0f + 3.0f * saturation)));
+      const uint32_t position = (uint32_t)(driven + 32768);
+      const uint32_t index = position >> 8;
+      const int32_t delta = (int32_t)curve[index + 1] - curve[index];
+      const int32_t fraction = (int32_t)(position & 255U);
+      const int32_t shaped = curve[index] +
+          (delta * fraction + (delta >= 0 ? 128 : -128)) / 256;
+      const int32_t wet = shaped * 2;
+      const int32_t mix = (int32_t)(saturation * 1024.0f + 0.5f);
+      return (int16_t)((dry * (1024 - mix) + wet * mix + 512) >> 10);
     }
 
     /** Tube-Style Asymmetric Saturation
