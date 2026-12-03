@@ -53,25 +53,6 @@ The MPE specification permits manager Note On/Off and requires manager bend to c
 
 This is a reusable state tracker, not a complete MPE instrument or conformance certification. Mono Mode 4, polyphonic key pressure, program changes, other pedals, SysEx, voice allocation, release velocity, and sound-parameter assignment are outside its implementation.
 
-## Drone Machine Blue integration
-
-| MIDI preset | Note mapping | CC layout |
-|---|---|---|
-| 1 | Standard: channel 1 polyphonic; 11–15 fixed voices | Original |
-| 2 | Same standard mapping | Wander/timbre |
-| 3 | MPE, default lower zone channels 2–16 | Same as preset 2 |
-| 4–17 | Standard | Empty parameter table; existing special CCs remain |
-
-Select preset 3 using the existing encoder MIDI-preset selector. Send preset 2's ordinary CCs on the MPE manager channel (normally channel 1). In particular, CC106 still controls both delay levels plus feedback, and CC107 reverb. Member CC74 is expression, not a mapped synth control. Both zones share the same five-voice instrument and CC layout. Unzoned channels retain standard routing. Selecting presets 1/2 keeps standard notes even if an external controller sends MPE configuration.
-
-MPE notes use idle voices, then released voices, then held MIDI voices in round-robin order; physical-touch voices are excluded. If all pads are held, additional MPE notes are ignored. Pitch matching includes channel. Touch and CC45–49 takeover remove MIDI expression. Equal-pitch duplicate Note Off releases all matching active voices on that channel. With more than five sounding notes, voices are stolen; a late Note Off cannot distinguish an older stolen note from a newer identical channel/pitch, a MIDI 1.0 identity limitation.
-
-Velocity sets an amplitude floor (`velocity/127`); pressure swells it toward 1.0. Thus velocity 127 is already full level. CC74 scales existing per-voice FM depth from 0 to 127/64, with 64 neutral; an existing depth of zero stays zero. These targets are transient, atomic, and smoothed by audio; they do not change saved mixer/timbre values. The existing serial FM chain means a MIDI voice's timbre can indirectly affect other voices, including touch voices.
-
-MPE Note Off freezes **all** expression, including manager bend, to preserve the project's earlier requirement that released notes ignore subsequent bends. This intentionally differs from the specification's manager-bend release behavior. Standard Note Off retains the previous behavior: it removes bend immediately. Sustain extends MPE envelope lifetime but does not extend expression ownership. Only manager CC64 is supported; CC120 stops affected voices and CC123 releases their keys (respecting sustain).
-
-Changing the MIDI preset releases MIDI voices, clears bend/shift state, and resets MPE zones. Reselecting the current preset leaves active notes and zone configuration intact. Existing touch voices continue. Note pitches still use the instrument's existing just-intonation conversion, glide, and wander behavior.
-
 ## Verification
 
 Host tests (C++11 for the reusable tracker, C++17 for extracted sketch handlers) cover parser ordering, zones, ranges, expression, note lifetimes, sustain, touch exclusion and standard routing. Run from the M16 repository:
@@ -79,9 +60,10 @@ Host tests (C++11 for the reusable tracker, C++17 for extracted sketch handlers)
 ```sh
 c++ -std=c++11 -fsanitize=address,undefined tests/midi_mpe_test.cpp -o /tmp/midi_mpe_test
 /tmp/midi_mpe_test
-python3 tests/drone_mpe_test.py '/path/to/Drone_Machine_Blue_Code.ino'
 ```
 
-The sketch-handler test uses DSP/UI stubs; it does not verify audio quality or physical input. Hardware checks should include sliding/bending while holding multiple notes, note release followed by channel reuse, sustain, all five touch pads held, preset switching, CC106/107 on channel 1, and upper-zone/RPN configuration.
-
-Build checks passed: full Drone sketch on Arduino-ESP32 3.3.11 (ESP32-S3, 8MB flash, OPI PSRAM); helper smoke sketches on Pico core6.1.0 and Teensy4.0 core1.62.0. Teensy emits the existing library architecture-metadata warning (`avr` versus `teensy4`), but compiles successfully. These checks do not test MIDI wiring or controller behavior.
+The C++ tracker test validates the reusable MIDI16 helper. Hardware checks are
+application-specific; verify note allocation, expression updates, sustain,
+controller resets, and release behavior with the intended MPE controller and
+instrument. The tracker itself does not render audio or certify the application's
+MPE conformance.

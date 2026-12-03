@@ -243,6 +243,52 @@ audioBlockWrite(voiceIsActive ? sample : 0,
 
 Avoid allocation, `Serial.print()`, blocking I/O, and general-purpose `rand()` inside `audioUpdate()` or the post-process callback. Initialize buffers before `audioStart()` and use `audioRand()` when audio-rate randomness is required.
 
+## ESP32: placing the render callback in instruction RAM
+
+On ESP32 targets, `IRAM_ATTR` can place a hot audio callback in internal
+instruction RAM instead of executing it from flash. This can reduce instruction
+fetch/cache stalls in CPU-heavy sketches when profiling shows that the render
+path is missing its audio deadline. It is a targeted optimization to measure on
+the actual board and workload; it is not required for ordinary sketches and
+does not automatically move called functions or data into internal RAM.
+
+```cpp
+void IRAM_ATTR audioUpdate() {
+  int32_t sample = oscillator.next();
+  audioBlockWrite(sample, sample);
+}
+```
+
+For callbacks registered as post-process functions, apply the attribute to the
+callback definition and make the declaration visible before it is registered.
+Profile first, then consider placing the measured hot helpers in IRAM as well:
+
+```cpp
+void IRAM_ATTR processMasterEffects(int32_t& left, int32_t& right);
+
+void setup() {
+  setAudioPostProcessCallback(processMasterEffects);
+  audioStart();
+}
+
+void IRAM_ATTR processMasterEffects(int32_t& left, int32_t& right) {
+  // Bounded, audio-safe processing; avoid flash-dependent work here.
+}
+```
+
+`IRAM_ATTR` affects code placement, not the callback's execution rules. Keep
+the render path bounded and avoid allocation, logging, blocking calls, and
+flash operations. An IRAM function must also avoid calling code or reading
+constant data that can require flash while the cache is unavailable. Start by
+placing only measured hot functions; moving a large call graph consumes scarce
+IRAM and can expose flash dependencies. Non-ESP32 builds may not define
+`IRAM_ATTR`, so guard the attribute or define a platform-specific macro when a
+single sketch must compile across M16 targets.
+
+In one Synth using ESP32-S3 / Arduino-ESP32 4.0.0, placing `audioUpdate()`,
+the active filter-cutoff update helper, and the post-process callback in IRAM
+reduced measured audio CPU cycles per frame by 50%.
+
 ## Practical decision rule
 
 ```text
