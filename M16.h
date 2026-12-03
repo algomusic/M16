@@ -661,7 +661,6 @@ inline bool audioEffectsTaskIsActive() {
     #endif
   }
 
-  static const i2s_port_t i2s_num = I2S_NUM_0;
   int i2sPinsOut [] = {38, 39, 40, 18}; // bck, ws, dout, din
 
   i2s_chan_handle_t tx_handle = NULL;
