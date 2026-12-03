@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 #if IS_ESP32()
+#include <HardwareSerial.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #endif
@@ -303,10 +304,8 @@ public:
   MIDI16(int rx, int tx) : recievePin(rx), transmitPin(tx) {
     delete[] message;
     message = new uint8_t[3];
-    #if IS_ESP32()
-    #include <HardwareSerial.h>
-    MIDI16_UART.begin(31250, SERIAL_8N1, rx, tx);
-    #endif
+    // ESP32 UART startup is deferred until first I/O or beginClockTask().
+    // A global MIDI16 can be constructed before the global HardwareSerial.
     #if IS_ESP8266()
     Serial.begin(31250);
     #endif
@@ -333,6 +332,7 @@ public:
    *                   configMAX_PRIORITIES-2 to avoid being starved. */
   void beginClockTask(int coreID = 1, int priority = 5) {
     if (_clockTaskHandle) return;
+    if (!ensureUartStarted()) return;
     _clockTaskActive = true;   // switch read() to ring-buffer mode first
     BaseType_t created = xTaskCreatePinnedToCore(
         _clockTaskFn, "midi_clk", 2048,
@@ -488,6 +488,9 @@ public:
    *  running status, split UART arrivals, and interleaved Real-Time bytes are
    *  handled without losing the surrounding channel message. */
   uint16_t read() {
+    #if IS_ESP32()
+    if (!ensureUartStarted()) return 0;
+    #endif
     // Drain only bytes already available. An incomplete channel message stays
     // in parser state until a later call, rather than blocking the audio/control
     // loop or discarding data bytes that have not reached the UART yet.
@@ -599,6 +602,19 @@ public:
   }
 
 private:
+  #if IS_ESP32()
+  bool _uartStarted = false;
+
+  // Call from setup()/loop() before starting a worker that owns UART I/O.
+  // Failed initialization remains retryable on the next operation.
+  bool ensureUartStarted() {
+    if (!_uartStarted) {
+      MIDI16_UART.begin(31250, SERIAL_8N1, recievePin, transmitPin);
+      _uartStarted = (bool)MIDI16_UART;
+    }
+    return _uartStarted;
+  }
+  #endif
   struct MidiEvent {
     uint8_t status;
     uint8_t data1;
@@ -1088,6 +1104,7 @@ private:
   void sendChannelMessage(uint8_t status, uint8_t data1, uint8_t data2,
                           uint8_t length) {
     #if IS_ESP32()
+    if (!ensureUartStarted()) return;
     if (_clockTaskActive) {
       txMessagePush(status, data1, data2, length);
       return;
@@ -1100,6 +1117,7 @@ private:
 
   void sendRealtimeMessage(uint8_t value) {
     #if IS_ESP32()
+    if (!ensureUartStarted()) return;
     if (_clockTaskActive) {
       txRealtimePush(value);
       return;
