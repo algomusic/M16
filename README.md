@@ -31,7 +31,7 @@ M16 prioritises audio processing and may not play well with other libraries wher
 
 API documentation is in the [M16 Wiki](https://github.com/algomusic/M16/wiki).
 
-Designed for use with the Arduino IDE. ESP32 requires board manager version 3 of 4.
+Designed for use with the Arduino IDE. ESP32 requires board manager version 3 or 4.
 
 M16 is inspired by the 8-bit Mozzi audio library by Tim Barrass 2012
 
