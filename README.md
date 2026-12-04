@@ -15,6 +15,8 @@ Default output connections to I2S DAC boards are:
 
 - Teensy 4 - GPIO 21 -> BCLK, GPIO 7 -> DOUT, and GPIO 20 -> LRCLK (WS), and GPIO 8 -> DIN
 
+I2S audio input on the Pico and Teensy requires calling audioInputStart(), and the Pico uses separate clocks: BCLK GPIO 20 and WS GPIO 21 by default.
+
 Some I2S DAC boards often require other terminals to be grounded.
 
 The `seti2sPins(BCK, WS, DOUT, DIN)` function can be used on ESP32 and Pi Pico to redefine the pins. The value of -1 for DIN disables audio input.
