@@ -7,7 +7,7 @@ Always include `M16.h` in your sketch and add an `audioUpdate()` function that e
 
 Default output connections to I2S DAC boards are:
 
-- ESP8266 - GPIO 15 -> BCLK, GPIO 3 (RX) -> DOUT, and GPIO 2 -> LRCLK (WS) (no i2s Input support)
+- ESP8266 - GPIO 15 -> BCLK, GPIO 2 -> LRCLK (WS), and GPIO 3 (RX) -> DOUT (no i2s Input support)
 
 - ESP32 - GPIO 38 -> BCLK, GPIO 39 -> LRCLK (WS), GPIO 40 -> DOUT, and GPIO 18 -> DIN
 
