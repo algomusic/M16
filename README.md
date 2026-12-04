@@ -9,7 +9,7 @@ Default output connections to I2S DAC boards are:
 
 - ESP8266 - GPIO 15 -> BCLK, GPIO 3 (RX) -> DOUT, and GPIO 2 -> LRCLK (WS) (no i2s Input support)
 
-- ESP32 - GPIO 38 -> BCLK, GPIO 39 -> DOUT, GPIO 40 -> LRCLK (WS), and GPIO 18 -> DIN
+- ESP32 - GPIO 38 -> BCLK, GPIO 39 -> LRCLK (WS), GPIO 40 -> DOUT, and GPIO 18 -> DIN
 
 - Pi Pico 2 - GPIO 16 -> BCLK, GPIO 18 -> DOUT, GPIO 17 -> LRCLK (WS), and GPIO 19 -> DIN
 
