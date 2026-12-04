@@ -17,9 +17,9 @@ Default output connections to I2S DAC boards are:
 
 I2S audio input on the Pico and Teensy requires calling audioInputStart(), and the Pico uses separate clocks: BCLK GPIO 20 and WS GPIO 21 by default.
 
-Some I2S DAC boards often require other terminals to be grounded.
-
 The `seti2sPins(BCK, WS, DOUT, DIN)` function can be used on ESP32 and Pi Pico to redefine the pins. On the ESP32, the value of -1 for DIN disables audio input.
+
+Some I2S DAC boards often require other terminals to be grounded.
 
 ESP32 defaults to one deterministic audio task on a dedicated core, leaving the other core available for `loop()`, controls, MIDI, USB, and UI work. Independent polyphonic voice arrays can explicitly enable dual-core rendering on ESP32 and Pi Pico with `setIsDualCore(true)` and must partition their voice loop with `audioPartitionOffset()` and `audioPartitionStride()`.
 
