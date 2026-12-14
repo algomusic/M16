@@ -29,7 +29,7 @@ void updateInputFrequencies(uint8_t value) {
 
 void setup() {
     setSampleRate(48000);
-    setIsDualCore(false); // All three oscillators and the Rungler have one owner.
+    setIsDualCore(false); // All three oscillators and the Rungler have one owner core.
     #if IS_ESP32()
     seti2sPins(38, 39, 40, -1);
     #elif IS_RP2040()
@@ -48,7 +48,7 @@ void setup() {
         dataFrequencies[level] = fminf(SAMPLE_RATE * 0.45f, dataFrequency * powf(2.0f, 4.0f * dataFeedback * cv));
         clockFrequencies[level] = fminf(SAMPLE_RATE * 0.45f, clockFrequency * powf(2.0f, 4.0f * clockFeedback * cv));
     }
-    effects.resetRungler(0xEB); // Web lab's startup pattern for its default seed 1.
+    effects.resetRungler(0xEB); // Startup pattern for default seed of 1.
     updateInputFrequencies(previousRungler);
     sineOsc.sinGen();
     sineOsc.setFreq(400);
