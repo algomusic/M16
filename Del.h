@@ -313,7 +313,8 @@ public:
     #endif
   }
 
-  /** Fill the delay with silence */
+  /** Fill the delay with silence and reset its position. Call only while no
+   *  task is processing this instance. */
   void empty() {
     if (!delayBuffer) return; 
     for(unsigned int i=0; i<delayBufferSize_samples; i++) {
