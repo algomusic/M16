@@ -14,6 +14,7 @@
 #ifndef FX_H_
 #define FX_H_
 
+#include <stdint.h>
 #include "Del.h"
 #include "Osc.h"
 #include "All.h"
@@ -27,6 +28,18 @@
 class FX {
 
   private:
+    uint8_t runglerRegister = 0;
+    uint8_t runglerOutput = 0;
+    bool runglerClockHigh = false;
+
+    static inline uint8_t runglerDac(uint8_t pattern) {
+      const uint8_t level = ((pattern >> 3) & 4)
+                          | ((pattern >> 5) & 2)
+                          | (pattern >> 7);
+      static const uint8_t levels[8] = {0, 36, 73, 109, 146, 182, 219, 255};
+      return levels[level];
+    }
+
     // Positive half of 38000 * atan(input * MAX_16_INV), sampled every 64.
     // The output reaches 16-bit full scale at input 38272.
     static const uint16_t* softClipAtanTable() {
@@ -95,6 +108,38 @@ class FX {
 
     /** Constructor. */
     FX() {}
+
+    /** Reset Rungler history to an eight-bit starting pattern (default zero).
+     * A mixed pattern gives more varied XOR loops at integer oscillator ratios.
+     * The held output immediately reflects the seed, and clock history is low.
+     * Call before audioStart(), or from the Rungler's audio owner.
+     */
+    void resetRungler(uint8_t seed = 0) {
+      runglerRegister = seed;
+      runglerOutput = runglerDac(seed);
+      runglerClockHigh = false;
+    }
+
+    /** Clocked Rungler: pass the current data and clock oscillator samples.
+     * Positive samples are logic 1; zero/negative samples are logic 0.
+     * On each low-to-high clock edge, XOR data with the old cell 8, then
+     * shift it into cell 1. Cells 6/7/8 have DAC weights 4/2/1, respectively.
+     * Return the held uint8_t value: 0, 36, 73, 109, 146, 182, 219 or 255.
+     * The register starts at zero; an initially positive clock clocks once.
+     * Call once per sample, from one owner, using one FX instance per Rungler.
+     * This processes sampled edges, without sub-sample timing or pitch feedback.
+     * Reference: pereamengual.github.io/acmc-2026-rungler/lab/
+     */
+    inline uint8_t rungler(int16_t dataSample, int16_t clockSample) {
+      const bool clockHigh = clockSample > 0;
+      if (clockHigh && !runglerClockHigh) {
+        const uint8_t data = (dataSample > 0) ^ (runglerRegister >> 7);
+        runglerRegister = (uint8_t)((runglerRegister << 1) | data);
+        runglerOutput = runglerDac(runglerRegister);
+      }
+      runglerClockHigh = clockHigh;
+      return runglerOutput;
+    }
 
     /** Wave Folding
     *  Fold clipped values
@@ -955,6 +1000,27 @@ class FX {
       reverbInterpPrevR = seedR;
     }
 
+    /** Clear reverb buffers and history without changing settings or allocating.
+     * Call only while no task is processing this FX instance. */
+    void clearReverb() {
+      if (revBuf1) memset(revBuf1, 0, REV_BUF_SIZE * 4 * sizeof(int16_t));
+      delay1.empty();
+      delay2.empty();
+      delay3.empty();
+      delay4.empty();
+      revWritePos = 0;
+      revFilterStore1 = revFilterStore2 = revFilterStore3 = revFilterStore4 = 0;
+      revInputHPF_L = revInputHPF_R = 0;
+      revWetL = revWetR = 0;
+      reverbInterpToggle = false;
+      resetReverbInterp();
+      reverbShimmerPos1 = min((int)700, (int)reverbShimmerMaxOffset);
+      reverbShimmerPos2 = min((int)1400, (int)reverbShimmerMaxOffset);
+      reverbShimmerFade = 0;
+      reverbShimmerFadeStep = 8;
+      reverbShimmerRandom = 0x6d2b79f5;
+    }
+
     /** A simple 'Chamberlin' reverb using allpass filter preprocessor and recursive delay lines. */
     inline
     void reverbStereo2(int32_t audioInLeft, int32_t audioInRight, int32_t &audioOutLeft, int32_t &audioOutRight) {
@@ -1397,7 +1463,7 @@ class FX {
     inline
     void setChorusWidth(float depth) {
       if (!chorusInitiated) initChorus();
-      chorusLfoWidth = pow(max(0.0f, depth), 1.5) * 3.0d;
+      chorusLfoWidth = pow(max(0.0f, depth), 1.5) * 3.0;
     }
 
     /** Set the chorus rate
