@@ -256,7 +256,8 @@ public:
     return filtered;
   }
 
-  /** Clear the delay buffer */
+  /** Clear the delay buffer and history. Call only while no task is processing
+   *  this instance. */
   void empty() {
     for (int i = 0; i < BUFFER_SIZE; i++) {
       delayBuffer[i] = 0;
