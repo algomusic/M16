@@ -188,7 +188,8 @@ public:
     return value;
   }
 
-  /** Updates the phase according to the current frequency and returns the sample at the new phase position.
+  /** Return a sample and advance the phase uniformly. Periodic low-band reads
+   * use fractional linear interpolation; noise/crackle retain direct lookup.
 	* @return outSamp The next sample.
 	*/
 	inline
@@ -251,7 +252,8 @@ public:
       }
 
       int idx = (myPhase >> 16) & (TABLE_SIZE - 1);
-      sampVal = cachedBandPtr[idx];
+      sampVal = cachedBandPtr == waveTable
+          ? pulseLinear(cachedBandPtr, myPhase) : cachedBandPtr[idx];
 
       if (spreadActive) {
         sampVal = doSpreadAtomic(sampVal);
@@ -290,7 +292,8 @@ public:
     int idx = (isNoise && !isCrackle)
                 ? noiseTableIndex(phase_fractional)
                 : (phase_fractional >> 16);
-    sampVal = bandPtr[idx];
+    sampVal = !isNoise && !isCrackle && bandPtr == waveTable
+        ? pulseLinear(bandPtr, phase_fractional) : bandPtr[idx];
     incrementPhase();
     if (spreadActive) {
       sampVal = doSpread(sampVal);
@@ -362,14 +365,15 @@ public:
 
     int idx = isNoise ? noiseTableIndex(myPhase)
                       : ((myPhase >> 16) & (TABLE_SIZE - 1));
-    sampVal = cachedBandPtr[idx];
+    sampVal = !isNoise && cachedBandPtr == waveTable
+        ? pulseLinear(cachedBandPtr, myPhase) : cachedBandPtr[idx];
     if (spreadActive) sampVal = doSpread(sampVal);
     return sampVal;
   }
 
   /** Updates the phase and returns the next sample with interpolation.
-   * Uses cubic interpolation for high band (>831Hz), linear for mid band (>208Hz),
-   * smoothing for low band. Thresholds match band selection in setFreq().
+   * Uses cubic interpolation above 831 Hz and linear interpolation below it.
+   * Noise/crackle retain their existing low-band path.
    * PWM uses the same linear-interpolated path as next() at every frequency.
    * @return sampVal The next sample.
    */
@@ -423,8 +427,8 @@ public:
         int16_t s1 = cachedBandPtr[(idx + 1) & (TABLE_SIZE - 1)];
         sampVal = s0 + (((s1 - s0) * frac) >> 10);
       } else {
-        // Low-frequency: direct lookup (smoothing handled at output stage)
-        sampVal = cachedBandPtr[idx];
+        // Preserve the fractional position instead of stair-stepping at low pitch.
+        sampVal = pulseLinear(cachedBandPtr, myPhase);
       }
 
       if (spreadActive) {
@@ -457,10 +461,16 @@ public:
       int16_t s1 = bandPtr[(idx + 1) & (TABLE_SIZE - 1)];
       sampVal = s0 + (((s1 - s0) * frac) >> 10);
     } else {
-      sampVal = bandPtr[idx];
-      if (bandPtr == waveTable) {
-        sampVal = (sampVal + prevSampVal) >> 1;
-        prevSampVal = sampVal;
+      // Interpolate the phase, not successive output samples. A history smoother
+      // adds pitch-dependent lag and can carry a transient into a new note.
+      if (!isNoise && !isCrackle) {
+        sampVal = pulseLinear(bandPtr, phase_fractional);
+      } else {
+        sampVal = bandPtr[idx];
+        if (bandPtr == waveTable) {
+          sampVal = (sampVal + prevSampVal) >> 1;
+          prevSampVal = sampVal;
+        }
       }
     }
     incrementPhase();
@@ -1988,7 +1998,7 @@ public:
   */
   static void cosGen(int16_t * theTable) {
     for(int i=0; i<TABLE_SIZE; i++) {
-      int samp = (cos(2 * 3.14159 * i * TABLE_SIZE_INV) * MAX_16);
+      int samp = (int)lround(cos(6.2831853071795864769 * i / TABLE_SIZE) * MAX_16);
       theTable[i] = samp; // low
       theTable[i + TABLE_SIZE] = samp; // mid
       theTable[i + TABLE_SIZE * 2] = samp; // high
@@ -2001,7 +2011,9 @@ public:
   */
   static void sinGen(int16_t * theTable) {
     for(int i=0; i<TABLE_SIZE; i++) {
-      int samp = (sin(2 * 3.14159 * i * TABLE_SIZE_INV) * MAX_16);
+      // One periodic cycle, with exact cardinal samples after rounding. Sine
+      // needs no band limiting: every selectable band must be identical.
+      int samp = (int)lround(sin(6.2831853071795864769 * i / TABLE_SIZE) * MAX_16);
       theTable[i] = samp; // low
       theTable[i + TABLE_SIZE] = samp; // mid
       theTable[i + TABLE_SIZE * 2] = samp; // high
@@ -2012,13 +2024,7 @@ public:
   /** Generate a sine wave for the oscillator */
   void sinGen() {
     allocateWavetable();
-    for(int i=0; i<TABLE_SIZE; i++) {
-      int samp = (sin(2 * 3.14159 * i * TABLE_SIZE_INV) * MAX_16);
-      waveTable[i] = samp; // low
-      waveTable[i + TABLE_SIZE] = samp; // mid
-      waveTable[i + TABLE_SIZE * 2] = samp; // high
-      waveTable[i + TABLE_SIZE * 3] = samp; // very high
-    }
+    Osc::sinGen(waveTable);
   }
 
   /** Generate a triangle wave for the provided wavetable
