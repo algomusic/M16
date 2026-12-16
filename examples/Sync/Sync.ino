@@ -1,27 +1,13 @@
-// M16 Audio Sync example
-// Use GPIO pins for audio sync clock
-// 3.5mm jack tip pin is the audio pulse from Korg Volca and Teenage Engineering, 
-// Jack sleve needs to be gounded to microcontroller
-// For sync input, read the level on an analog GPIO pin
-// For sync output, use a votage divider at about 2:1 (e.g. 10k and 5k) to reduce 3.3v GPIO output to just below the 1.4v line level signal
-// Sync class defaults to 2 ppqn (TE and Korg standard) and allows for others such as 4 ppqn (every 16th, used by modular).
-// If the GPIO pins are floating then sync behavior will be a bit crazy.
-
+// M16 Audio Sync example. Use a board-appropriate analog input and a
+// Sync Out driver suited to the receiving device. Bias Sync In low when idle.
 #include "M16.h"
 #include "Sync.h"
 #include "Osc.h"
 #include "Env.h"
 
-Sync audioSync(15, 33); // in and out GPIO pins
+Sync audioSync(17, 48); // Example GPIOs. For sProject v4 use 17 and 48.
 Osc aOsc1;
 Env ampEnv;
-unsigned long pitchTime = millis();
-unsigned long readPulseDelta = 2;
-unsigned long writePulseDelta = 2;
-
-int prevVal = 0;
-unsigned long msNow, readPulseTime, writePulseTime;
-float inputBPM;
 
 void playNote() {
   int pitch = random(24) + 58;
@@ -32,41 +18,26 @@ void playNote() {
 void setup() {
   Serial.begin(115200);
   audioSync.setOutBpm(120);
+  audioSync.setPPQN(2);
+  audioSync.setPulseWidth(15);
+  audioSync.setFollowInput(true);
   aOsc1.sinGen(); // fill the wavetable with a sinewave
   aOsc1.setPitch(69);
-  // seti2sPins(25, 27, 12, 21); // bck, ws, data_out, data_in // change defaults
+  // seti2sPins(38, 39, 40, -1); // bck, ws, data_out, data_in // change defaults
   // useInternalDAC();
   audioStart();
   Serial.println("Output BPM = " + String(audioSync.getOutBpm()));
 }
 
 void loop() {
-  msNow = millis();
+  static uint32_t lastSyncPoll = 0;
+  const uint32_t now = millis();
+  if (now - lastSyncPoll < 1) return;
+  lastSyncPoll = now;
 
-  // read sync
-  if (msNow - readPulseTime >= readPulseDelta) {
-    // Sync pulse is about 4ms, so delta between reads should no longer than that 
-    readPulseTime += readPulseDelta;
-    if(audioSync.receivePulse(msNow)){
-      playNote();
-      float newBPM = audioSync.getInBpm();
-      if (fabs(newBPM - inputBPM) >= 1) {
-        inputBPM = newBPM;
-        Serial.println("Input BPM = " + String(inputBPM));
-      }
-    }
-  }
-
-  // write sync
-  if (msNow - writePulseTime >= writePulseDelta) {
-      writePulseTime += writePulseDelta;
-    if (audioSync.pulseOnTime(msNow)) {
-      audioSync.startPulse();
-    }
-    if (audioSync.pulseOffTime(msNow)) {
-      audioSync.endPulse();
-    }
-  }
+  if (audioSync.receivePulse(now)) playNote();
+  if (audioSync.pulseOffTime(now)) audioSync.endPulse();
+  if (audioSync.pulseOnTime(now)) audioSync.startPulse();
 }
 
 /* The audioUpdate function is required in all M16 programs

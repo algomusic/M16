@@ -1,16 +1,16 @@
 /*
  * by Andrew R. Brown 2025
  *
- * Simple audio sync send and recieve functionalty for M16
+ * Simple audio sync send and receive functionality for M16
  * Use GPIO pins for audio sync clock
  * 3.5mm jack tip is the audio pulse from Korg Volca and Teenage Engineering, and similar.
- * Jack sleve needs to be gounded to microcontroller
+ * Jack sleeve needs to be grounded to microcontroller
  * For sync input, connect audio pulse signal to an analog GPIO pin
- * For sync output, use a votage divider from GPIO pin at about 2:1 (e.g. 10k and 5k resistors) 
- *  to reduce 3.3v GPIO output to just below the 1.4v line level signal
+ * For sync output, use a voltage divider or output driver suited to the receiver.
+ *  A 10k/5k divider produces approximately 1.1 V from a 3.3 V output.
  * This sync class defaults to 2 PPQN (TE and Korg standard) 
  *  and allows for others such as 4 PPQN (every 16th, used by modular).
- * If the GPIO pins are floating then sync behavior will be a bit crazy - careful.
+ * Bias unused sync inputs low on the board to prevent false clock detection.
  *
  * This file is part of the M16 audio library.
  * M16 is inspired by the 8-bit Mozzi audio library by Tim Barrass 2012
@@ -21,134 +21,212 @@
 #ifndef SYNC_H_
 #define SYNC_H_
 
+#include <Arduino.h>
+#include <math.h>
+#include <stdint.h>
+
+// Poll receivePulse(), pulseOffTime() and pulseOnTime() from one owner,
+// ideally every millisecond. Configure input bias for your board before polling.
 class Sync {
-
 public:
-
-  /** Constructor */
-  Sync() : Sync(45, 46) {}  // 45 & 46 for sProject board v3
-
-  /** Constructor */
-  Sync(int inPin, int outPin):transmitPin(outPin), receivePin(inPin) {
-    pinMode(receivePin, INPUT_PULLUP); // sync in
-    pinMode(transmitPin, OUTPUT); // sync out
+  Sync() : Sync(17, 48) {}  // sProject board v4
+  Sync(int inPin, int outPin) : transmitPin(outPin), receivePin(inPin) {
+    pinMode(receivePin, INPUT);
+    pinMode(transmitPin, OUTPUT);
+    digitalWrite(transmitPin, LOW);
   }
 
-  /** Set the pulses per quater note */
+  /** Set the shared input and output pulses per quarter note (1..255). */
   void setPPQN(int val) {
-    if (val > 0) PPQN = val;
+    if (val > 0 && val <= 255 && val != ppqn) {
+      ppqn = val;
+      clearInputLock();
+    }
   }
 
-  /** Get the pulses per quater note */
-  int getPPQN() {
-    return PPQN;
-  }
+  int getPPQN() { return ppqn; }
 
-  /** Specify the PBM for sync out */
+  /** Set the internal output tempo, also used when external sync is lost. */
   void setOutBpm(float bpm) {
-    if (bpm > 0) {
-      outBpm = bpm;
-      beatOutDelta = 60000 / bpm;
-      pulseOutDelta = beatOutDelta / PPQN;
-    }
+    if (isfinite(bpm) && bpm > 0.0f) outBpm = bpm;
   }
 
-  /** Get the BPM used for sync out */
+  /** Return the effective output BPM. */
   float getOutBpm() {
-    return outBpm;
+    return followInput && isLocked() ? getInBpm() : outBpm;
   }
 
-  /** Check if its time for the next out pulse */
+  /** Enable external tempo and phase following for the output clock. */
+  void setFollowInput(bool enabled) { followInput = enabled; }
+
+  /** Set output pulse width in milliseconds. Default is 5 ms. */
+  void setPulseWidth(unsigned int ms) {
+    if (ms > 0) pulseWidthMs = ms;
+  }
+
+  /** Set the valid input tempo range. Defaults to 40..300 BPM. */
+  void setInputTempoRange(float minBpm, float maxBpm) {
+    if (!isfinite(minBpm) || !isfinite(maxBpm) || minBpm <= 0.0f ||
+        maxBpm < minBpm) return;
+    minimumBpm = minBpm;
+    maximumBpm = maxBpm;
+    clearInputLock();
+  }
+
+  /** Check the output deadline. Start the pulse with startPulse(). */
   bool pulseOnTime(unsigned long currMs) {
-    // Serial.println("currMs: " + String(currMs) + " pulseStartTime: " + String(pulseStartTime) + " pulseOutDelta: " + String(pulseOutDelta));
-    if (!pulseOutIsOn && currMs - pulseStartTime > pulseOutDelta) {
-      return true;
-    } else {
-      return false;
+    const uint32_t now = currMs;
+    if (!haveDeadline) {
+      nextOutput = now;
+      haveDeadline = true;
     }
+    return !pulseOutIsOn && (int32_t)(now - nextOutput) >= 0;
   }
 
-  /** Check if its time to end the out pulse */
+  /** Check whether the output pulse can be ended. */
   bool pulseOffTime(unsigned long currMs) {
-    if (pulseOutIsOn && currMs - pulseStartTime > 4UL) {
-      return true;
-    } else {
-      return false;
-    }
+    return pulseOutIsOn && (uint32_t)(currMs - lastOutput) >= activePulseWidth;
   }
 
-  /** Start the output pulse */
+  /** Start a pulse and advance the deadline without accumulating poll delays. */
   void startPulse() {
-    pulseOutIsOn = true;
-    pulseStartTime = millis();
+    const uint32_t now = millis();
+    const uint32_t period = outputPeriodMs();
+    if (haveDeadline && (int32_t)(now - nextOutput) >= 0)
+      nextOutput += ((now - nextOutput) / period + 1) * period;
+    else
+      nextOutput = now + period;
+    haveDeadline = true;
+    haveOutput = pulseOutIsOn = true;
+    lastOutput = now;
+    activePulseWidth = pulseWidthMs < period ? pulseWidthMs : period - 1;
     digitalWrite(transmitPin, HIGH);
   }
 
-  /** End the output pulse */
   void endPulse() {
     pulseOutIsOn = false;
     digitalWrite(transmitPin, LOW);
   }
 
+  /** Poll the input. Returns true on every PPQNth accepted pulse after lock. */
   bool receivePulse(unsigned long currMs) {
-    int val = analogRead(receivePin);
-    if (val == 0 && prevVal > threshold) {
-      prevVal = val;
+    const uint32_t now = currMs;
+    if (isLocked() && now - lastAccepted > 4.5f * inputPeriod)
+      clearInputLock();
+
+    const int sample = analogRead(receivePin);
+    const bool low = sample <= threshold / 2;
+    if (low) inputArmed = true;
+    if (inputArmed && !inputHigh && sample > threshold) {
+      inputHigh = true;
+      riseTime = now;
+      rejectPulse = haveOutput && now - lastOutput <= activePulseWidth + 2;
+      return false;
     }
-    bool result = false;
-    if (val > threshold && prevVal == 0) {
-      pulseDuration = currMs - oneOn;
-      pulseInDeltas[pulseInDeltaIndex] = pulseDuration;
-      pulseInDeltaIndex = (pulseInDeltaIndex + 1)%4;
-      oneOn = currMs;
-      beatInDelta = avePulseDelta() * 2;
-      inBPM = msToBpm(beatInDelta);
-      prevVal = val;
-      pulseInCount = (pulseInCount + 1)%PPQN;
-      if (pulseInCount == 0) {
-        result = true;
-      }
-    } else result = false;
-    return result;
+    if (!inputHigh || !low) return false;
+    inputHigh = false;
+    const uint32_t width = now - riseTime;
+    if (rejectPulse || width < 1 || width > 30) return false;
+
+    int beats = acceptInput();
+    if (beats == 0) return false;
+    if (followInput) steerOutput(now);
+    const bool quarterNote = beats >= ppqn - inputPulseCount;
+    inputPulseCount = (inputPulseCount + beats) % ppqn;
+    return quarterNote;
   }
 
-  /** Get the BPM from the sync in */
-  float getInBpm() {
-    return inBPM;
+  /** True while valid input pulses continue to arrive. Updated by receivePulse(). */
+  bool isLocked() const { return inputPeriod > 0.0f; }
+
+  /** Return the measured quarter note in milliseconds, or zero without lock. */
+  float getInBeatMs() const { return inputPeriod * ppqn; }
+
+  /** Return the measured input BPM, or the internal tempo before lock. */
+  float getInBpm() { return isLocked() ? 60000.0f / getInBeatMs() : outBpm; }
+
+  /** Set the ADC rising threshold. The falling threshold is half this value. */
+  void setThreshold(int val) {
+    if (val >= 0) threshold = val;
   }
 
 private:
-  uint8_t transmitPin, receivePin;
-  bool pulseOutIsOn = false;
-  uint8_t PPQN = 2;
-  unsigned long pulseOutDelta = 250;
-  unsigned long beatOutDelta = 500;
-  float outBpm = 120;
-  unsigned long pulseStartTime = 0;
-  int16_t * pulseInDeltas = new int16_t[4]; 
-  int16_t pulseInDeltaIndex = 0;
-  int16_t pulseDuration; 
-  int16_t threshold = 800;
-  int16_t beatInDelta = 500; // ms, default to 120 BPM
-  int16_t prevVal = 0;
-  unsigned long oneOn = 0;
-  int16_t pulseInCount = 0;
-  float inBPM = 120;
+  int transmitPin, receivePin;
+  int ppqn = 2, threshold = 800, inputPulseCount = 0;
+  float outBpm = 120.0f, minimumBpm = 40.0f, maximumBpm = 300.0f;
+  float inputPeriod = 0.0f, candidatePeriod = 0.0f;
+  uint32_t pulseWidthMs = 5, activePulseWidth = 5;
+  uint32_t lastOutput = 0, nextOutput = 0;
+  uint32_t riseTime = 0, lastInput = 0, lastAccepted = 0;
+  bool pulseOutIsOn = false, haveOutput = false, haveDeadline = false;
+  bool inputHigh = false, inputArmed = false, haveInput = false;
+  bool rejectPulse = false, followInput = false;
 
-  float msToBpm(int ms) {
-    return 60000 / ms;
+  void clearInputLock() {
+    inputPeriod = candidatePeriod = 0.0f;
+    inputPulseCount = 0;
+    haveInput = false;
   }
 
-  int bpmToMs(float bpm) {
-    return 60000 / bpm;
+  uint32_t outputPeriodMs() {
+    const float period = followInput && isLocked()
+        ? inputPeriod : 60000.0f / outBpm / ppqn;
+    return (uint32_t)(fminf(536870912.0f, fmaxf(2.0f, period)) + 0.5f);
   }
 
-  int avePulseDelta() {
-    int pd = 0;
-    for(int i=0; i<4; i++) {
-      pd += pulseInDeltas[i];
+  int acceptInput() {
+    const uint32_t gap = riseTime - lastInput;
+    const float minimumGap = fmaxf(1.0f, 60000.0f / maximumBpm / ppqn);
+    const float maximumGap = fmaxf(minimumGap, 60000.0f / minimumBpm / ppqn);
+    const bool validGap = haveInput && gap >= minimumGap - 2 && gap <= maximumGap + 2;
+    lastInput = riseTime;
+    haveInput = true;
+
+    if (isLocked()) {
+      const float periods = (riseTime - lastAccepted) / inputPeriod;
+      const int count = (int)(periods + 0.5f);
+      // A missed pulse can rejoin the grid without changing the tempo ratio.
+      if (gap >= minimumGap * 0.5f && count >= 1 && count <= 4 && fabsf(periods - count) <= 0.30f) {
+        const float measured = (float)(riseTime - lastAccepted) / count;
+        const float bounded = fminf(maximumGap, fmaxf(minimumGap, measured));
+        inputPeriod += (bounded - inputPeriod) * 0.2f;
+        lastAccepted = riseTime;
+        candidatePeriod = 0.0f;
+        return count;
+      }
     }
-    return pd * 0.25;
+    if (!validGap) {
+      candidatePeriod = 0.0f;
+    } else if (candidatePeriod > 0.0f && fabsf(gap - candidatePeriod) <= 0.15f * candidatePeriod) {
+      inputPeriod = fminf(maximumGap, fmaxf(minimumGap, (candidatePeriod + gap) * 0.5f));
+      lastAccepted = riseTime;
+      candidatePeriod = 0.0f;
+      inputPulseCount = 0;
+      return 1;
+    } else {
+      candidatePeriod = gap;
+    }
+    return 0;
+  }
+
+  void steerOutput(uint32_t now) {
+    if (!haveDeadline || (int32_t)(nextOutput - now) <= 0) return;
+    const int32_t period = outputPeriodMs();
+    // Lag keeps outgoing pulses clear of incoming edges on shared hardware.
+    const uint32_t lag = pulseWidthMs + 1 < (uint32_t)period / 2 ? pulseWidthMs + 1 : (uint32_t)period / 2;
+    int32_t correction = (int32_t)(lastAccepted + lag - nextOutput) % period;
+    if (correction < -period / 2) correction += period;
+    else if (correction > period / 2) correction -= period;
+    const int32_t maxCorrection = period / 8;
+    int32_t step = correction < -maxCorrection ? -maxCorrection :
+        correction > maxCorrection ? maxCorrection : correction;
+    // Avoid scheduling an outgoing high pulse across the expected input edge.
+    int32_t phase = (int32_t)(nextOutput + step - lastAccepted) % period;
+    if (phase < -period / 2) phase += period;
+    else if (phase > period / 2) phase -= period;
+    if (phase <= 0 && phase >= -(int32_t)(activePulseWidth + 2))
+      step += (int32_t)lag - phase;
+    nextOutput += step;
   }
 };
 
