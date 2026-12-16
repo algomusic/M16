@@ -2548,6 +2548,18 @@ inline float panRight(float panVal) {
   return _panTableR[i] + (_panTableR[i + 1] - _panTableR[i]) * frac;
 }
 
+/** Return the right gain of a linear crossfade. Position clamps to 0..1. */
+inline float fadeRight(float position) {
+  if (position <= 0.0f) return 0.0f;
+  if (position >= 1.0f) return 1.0f;
+  return position;
+}
+
+/** Return the complementary left gain of a linear crossfade. */
+inline float fadeLeft(float position) {
+  return 1.0f - fadeRight(position);
+}
+
 /** Return scaled floating point value 
 * Arduino map() function for floats
 */
