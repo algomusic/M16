@@ -16,6 +16,8 @@
 #ifndef COMB_H_
 #define COMB_H_
 
+#include <new>
+
 class Comb {
 
   public:
@@ -32,8 +34,7 @@ class Comb {
 
     /** Destructor */
     ~Comb() {
-      if (inputBuffer) { delete[] inputBuffer; inputBuffer = nullptr; }
-      if (outputBuffer) { delete[] outputBuffer; outputBuffer = nullptr; }
+      releaseBuffers();
     }
 
     /** Calculate the next comb filter sample, given an input signal.
@@ -170,7 +171,24 @@ class Comb {
     int16_t* outputBuffer = nullptr;
     uint16_t bufferWriteIndex = 0;
     uint16_t bufferReadIndex = 0;
-    bool usePSRAM = false;
+    bool useHeapAllocation = false;
+
+    void releaseBuffers() {
+      #if IS_ESP32()
+        if (useHeapAllocation) {
+          free(inputBuffer);
+          free(outputBuffer);
+        } else {
+          delete[] inputBuffer;
+          delete[] outputBuffer;
+        }
+      #else
+        delete[] inputBuffer;
+        delete[] outputBuffer;
+      #endif
+      inputBuffer = outputBuffer = nullptr;
+      useHeapAllocation = false;
+    }
 
     /** Update read index based on current write index and delay */
     void updateReadIndex() {
@@ -186,8 +204,7 @@ class Comb {
     /** Create both buffers with power-of-2 size */
     void createBuffers() {
       // Free existing buffers
-      if (inputBuffer) { delete[] inputBuffer; inputBuffer = nullptr; }
-      if (outputBuffer) { delete[] outputBuffer; outputBuffer = nullptr; }
+      releaseBuffers();
 
       // Calculate required size and round up to power of 2
       uint16_t requiredSize = (uint16_t)(combSize * 0.001f * SAMPLE_RATE);
@@ -199,31 +216,29 @@ class Comb {
 
       // Allocate buffers
       #if IS_ESP32()
-        // Check if enough PSRAM for both buffers with headroom
-        size_t totalSize = bufferSize_samples * sizeof(int16_t) * 2;
-        if (usePSRAM && isPSRAMAvailable() && getFreePSRAM() > totalSize + (totalSize / 10)) {
-          inputBuffer = psramAllocInt16(bufferSize_samples, nullptr);
-          outputBuffer = psramAllocInt16(bufferSize_samples, nullptr);
-          if (!inputBuffer || !outputBuffer) {
-            // Fallback to regular RAM
-            if (inputBuffer) { free(inputBuffer); inputBuffer = nullptr; }
-            if (outputBuffer) { free(outputBuffer); outputBuffer = nullptr; }
-            usePSRAM = false;
-          }
+        inputBuffer = M16MemoryDetail::allocateDspInt16(bufferSize_samples);
+        outputBuffer = M16MemoryDetail::allocateDspInt16(bufferSize_samples);
+        if (!inputBuffer || !outputBuffer) {
+          free(inputBuffer);
+          free(outputBuffer);
+          inputBuffer = outputBuffer = nullptr;
+        } else {
+          useHeapAllocation = true;
         }
         if (!inputBuffer) {
-          inputBuffer = new int16_t[bufferSize_samples]();
+          inputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
         }
         if (!outputBuffer) {
-          outputBuffer = new int16_t[bufferSize_samples]();
+          outputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
         }
       #else
-        inputBuffer = new int16_t[bufferSize_samples]();
-        outputBuffer = new int16_t[bufferSize_samples]();
+        inputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
+        outputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
       #endif
 
       if (!inputBuffer || !outputBuffer) {
         Serial.println("ERROR: Comb buffer allocation failed!");
+        releaseBuffers();
         bufferSize_samples = 0;
         bufferMask = 0;
         return;
@@ -236,9 +251,6 @@ class Comb {
 
     /** Initialize the comb filter */
     void initComb() {
-      #if IS_ESP32()
-        usePSRAM = isPSRAMAvailable();
-      #endif
       createBuffers();
       combInitiated = true;
     }
