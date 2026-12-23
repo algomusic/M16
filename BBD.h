@@ -24,9 +24,6 @@
 class BBD {
 
 public:
-  #if IS_ESP32() || IS_RP2040()
-  std::atomic<bool> _bbdLock{false};
-  #endif
 
 private:
   static const uint16_t BUFFER_SIZE = 4096;
@@ -282,31 +279,19 @@ public:
    * @return Delayed output sample
    */
   inline int16_t next(int32_t inValue) {
-    #if IS_ESP32() || IS_RP2040()
-    int16_t output = 0;
-    M16_ATOMIC_GUARD_BLOCKING(_bbdLock, { output = nextUnlocked(inValue); });
-    return output;
-    #else
     return nextUnlocked(inValue);
-    #endif
+
   }
 
   /** Process separate dry and delay-send inputs. The dry signal is mixed
    * unchanged while delaySendValue is accumulated into the BBD buffer.
    */
   inline int16_t next(int32_t dryValue, int32_t delaySendValue) {
-    #if IS_ESP32() || IS_RP2040()
-    int16_t output = 0;
-    M16_ATOMIC_GUARD_BLOCKING(_bbdLock, {
-      output = nextUnlocked(dryValue, delaySendValue);
-    });
-    return output;
-    #else
     return nextUnlocked(dryValue, delaySendValue);
-    #endif
+
   }
 
-  /** Process one sample without acquiring the BBD state lock.
+  /** Process one sample using the same single-owner processing as next().
    * Use only when exactly one audio core owns and advances this instance, such
    * as a master delay inside the post-combine callback. Parameter targets may
    * still be changed at control rate; targets use atomic publication on dual-core targets and each render call
@@ -318,8 +303,7 @@ public:
     return nextUnlocked(inValue, inValue);
   }
 
-  /** Process separate dry and delay-send inputs without acquiring the BBD
-   * state lock. Use only when one audio core owns this instance.
+  /** Process separate dry and delay-send inputs using the same single-owner processing. Use only when one audio core owns this instance.
    */
   inline int16_t nextUnlocked(int32_t dryInput, int32_t delaySendInput) {
     const uint32_t render__targetScanRate = _targetScanRate;
