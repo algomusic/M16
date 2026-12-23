@@ -10,10 +10,8 @@ WaveTable sawTable; // one wavetable shared by every voice
 
 unsigned long msNow = millis();
 unsigned long stepTime = msNow;
-unsigned long envTime = msNow;
 
 unsigned long stepDelta = 250;
-unsigned long envDelta = 4;
 int stepCnt = 0;
 int pent [] = {0, 2, 4, 7, 9};
 const int voices = 4; // change to alter texture and adjust for different CPU capabilities
@@ -37,7 +35,7 @@ void seqGen() {
   for (int i=0; i<voices; i++) {
     for (int j=0; j<16; j++) {
       if (rand(max(2, voices / 2) + 1) == 0) {
-        sequences[i].setStepValue(j, pitchQuantize(rand(48) + 36, pent, 0));
+        sequences[i].setStepValue(j, pitchQuantize(rand(48) + 36, pent, 0, 5));
       } else sequences[i].setStepValue(j, 0);
     }
   }
@@ -52,6 +50,7 @@ void setup() {
     oscillators[i].setPitch(60);
     oscillators[i].setSpread(rand(100) * 0.000001);
     ampEnvs[i].setAttack(10);
+    ampEnvs[i].setUpdateInterval(1.0f, i * (1.0f / voices));
     filters[i].setFreq(rand(4000) + 1000);
   }
   seqGen();
@@ -94,12 +93,24 @@ void loop() {
     stepCnt++;
   }
 
-  if ((unsigned long)(msNow - envTime) >= envDelta) {
-      envTime = msNow;
-    for (int i=0; i<voices; i++) {
-      ampEnvs[i].next();
-    }
+#if IS_ESP32()
+  static uint32_t diagnosticTime = 0;
+  if ((uint32_t)(msNow - diagnosticTime) >= 1000) {
+    diagnosticTime = msNow;
+
+    Serial.printf(
+      "sync=%lu consecutive=%lu max=%lu late=%lu producerYield=%lu "
+      "dmaTimeout=%lu dmaYield=%lu\n",
+      (unsigned long)audioBlockSyncTimeoutCount(),
+      (unsigned long)audioBlockConsecutiveSyncTimeoutCount(),
+      (unsigned long)audioBlockMaxConsecutiveSyncTimeoutCount(),
+      (unsigned long)audioBlockLateProducerRecoveryCount(),
+      (unsigned long)audioProducerStarvationYieldCount(),
+      (unsigned long)audioDmaWriteTimeoutCount(),
+      (unsigned long)audioDmaStarvationYieldCount()
+    );
   }
+#endif
 }
 
 // Note: use audioPartitionOffset/Stride/audioBlockWrite whenever audioUpdate()
@@ -118,7 +129,7 @@ void audioUpdate() {
   int32_t mix = 0;
   for (int i = audioPartitionOffset(); i < voices; i += audioPartitionStride()) {
     // The partition loop gives each oscillator one permanent audio-core owner.
-    mix += ((filters[i].nextLPF(oscillators[i].nextUnlocked()) * ampEnvs[i].getValue()) >> 15) * 0.6;
+    mix += ((filters[i].nextLPF(oscillators[i].next()) * ampEnvs[i].getValue()) >> 15) * 0.6;
   }
   audioBlockWrite(mix, mix);
 }
