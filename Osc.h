@@ -33,7 +33,7 @@ public:
   ~WaveTable() {
     if (_samples == nullptr) return;
     #if IS_ESP32()
-      if (_usesPSRAM) free(_samples);
+      if (_usesHeapAllocation) free(_samples);
       else delete[] _samples;
     #else
       delete[] _samples;
@@ -59,13 +59,13 @@ public:
 
 private:
   int16_t* _samples = nullptr;
-  bool _usesPSRAM = false;
+  bool _usesHeapAllocation = false;
 
   void allocate() {
     if (_samples != nullptr) return;
     #if IS_ESP32()
-      _samples = psramAllocInt16(FULL_TABLE_SIZE, "wavetable");
-      _usesPSRAM = (_samples != nullptr);
+      _samples = M16MemoryDetail::allocateDspInt16(FULL_TABLE_SIZE, "wavetable");
+      _usesHeapAllocation = (_samples != nullptr);
     #endif
     if (_samples == nullptr) {
       _samples = new int16_t[FULL_TABLE_SIZE];
@@ -193,19 +193,65 @@ public:
 	* @return outSamp The next sample.
 	*/
 	inline
-	int16_t next() {
+  #if defined(IRAM_ATTR)
+  __attribute__((always_inline))
+  #endif
+  int16_t next() {
+    applyPendingPhase();
     if (isDC) return MAX_16;
+    if (pulseWidthEnabled() || isSandH || isNoise || isCrackle)
+      return nextSpecial();
+    #if IS_ESP32() || IS_RP2040()
+    // Bounded coherent read; reuse the previous snapshot if a writer is busy.
+    uint32_t cachedIncrement;
+    int16_t* cachedBandPtr;
+    readFrequencySnapshot(cachedIncrement, cachedBandPtr);
+
+    // Safety check: if bandPtr is null or increment is zero, return silence
+    if (cachedBandPtr == nullptr || cachedIncrement == 0) {
+      return 0;
+    }
+
+    // Advance the audio owner’s phase.
+    uint32_t myPhase = advanceOwnedPhase(cachedIncrement);
+
+    // Apply deferred band change at a waveform zero crossing (same logic as phMod)
+    cachedBandPtr = applyPendingBand(cachedBandPtr, myPhase);
+
+    int idx = (myPhase >> 16) & (TABLE_SIZE - 1);
+    int32_t sampVal = cachedBandPtr == waveTable
+        ? pulseLinear(cachedBandPtr, myPhase) : cachedBandPtr[idx];
+
+    if (spreadActive) {
+      sampVal = doSpread(sampVal);
+    }
+    return sampVal;
+    #else
+    if (!bandPtr) return 0;
+    const int idx = (phase_fractional >> 16) & (TABLE_SIZE - 1);
+    int32_t sample = bandPtr == waveTable ? pulseLinear(bandPtr, phase_fractional) : bandPtr[idx];
+    incrementPhase();
+    return spreadActive ? doSpread(sample) : sample;
+    #endif
+  }
+
+private:
+  // Less frequent waveforms stay outside the common audio-rate path.
+  #if defined(IRAM_ATTR)
+  __attribute__((noinline))
+  #endif
+  int16_t nextSpecial() {
     if (pulseWidthEnabled()) return renderPulseWidth();
     int32_t sampVal;
-
     // Sample and hold: pick a random sample from the wavetable once per period
     if (isSandH) {
       #if IS_ESP32() || IS_RP2040()
       {
-        uint32_t cachedIncrement = __atomic_load_n(&phase_increment_fractional, __ATOMIC_RELAXED);
-        int16_t* cachedBandPtr = (int16_t*)__atomic_load_n((uintptr_t*)&bandPtr, __ATOMIC_RELAXED);
+        uint32_t cachedIncrement;
+        int16_t* cachedBandPtr;
+        readFrequencySnapshot(cachedIncrement, cachedBandPtr);
         if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
-        uint32_t myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
+        uint32_t myPhase = advanceOwnedPhase(cachedIncrement);
         uint32_t newPhase = myPhase + cachedIncrement;
         // Detect period wrap: check if we crossed a TABLE_SIZE boundary
         if ((myPhase & ~TABLE_SIZE_FP_MASK) != (newPhase & ~TABLE_SIZE_FP_MASK)) {
@@ -215,60 +261,24 @@ public:
       }
       #endif
       // Non-atomic fallback
-      phase_fractional += phase_increment_fractional;
+      storeOwnedPhase(phase_fractional + phase_increment_fractional);
       if (phase_fractional >= TABLE_SIZE_FP_CONST) {
-        phase_fractional &= TABLE_SIZE_FP_MASK;
+        storeOwnedPhase(phase_fractional & TABLE_SIZE_FP_MASK);
         sandHValue = bandPtr[audioRandomTableIndex()];
       }
       return sandHValue;
     }
 
     #if IS_ESP32() || IS_RP2040()
-    if (!isNoise && !isCrackle) {
-      // Bounded coherent read; reuse the previous snapshot if a writer is busy.
+    // Noise and crackle preserve the full phase accumulator for their lookup.
+    if (isNoise || isCrackle) {
       uint32_t cachedIncrement;
       int16_t* cachedBandPtr;
       readFrequencySnapshot(cachedIncrement, cachedBandPtr);
 
-      // Safety check: if bandPtr is null or increment is zero, return silence
-      if (cachedBandPtr == nullptr || cachedIncrement == 0) {
-        return 0;
-      }
-
-      // Atomic fetch-and-add: each core gets a unique phase value
-      uint32_t myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
-
-      // Apply deferred band change at a waveform zero crossing (same logic as phMod)
-      {
-        int16_t* pb = (int16_t*)__atomic_load_n((uintptr_t*)&_pendingBandPtr, __ATOMIC_RELAXED);
-        if (pb != nullptr) {
-          int rawIdx = (myPhase >> 16) & (TABLE_SIZE - 1);
-          if (abs(cachedBandPtr[rawIdx]) < (MAX_16 >> 3)) {
-            __atomic_store_n((uintptr_t*)&bandPtr, (uintptr_t)pb, __ATOMIC_RELAXED);
-            __atomic_store_n((uintptr_t*)&_pendingBandPtr, (uintptr_t)nullptr, __ATOMIC_RELAXED);
-            cachedBandPtr = pb;
-          }
-        }
-      }
-
-      int idx = (myPhase >> 16) & (TABLE_SIZE - 1);
-      sampVal = cachedBandPtr == waveTable
-          ? pulseLinear(cachedBandPtr, myPhase) : cachedBandPtr[idx];
-
-      if (spreadActive) {
-        sampVal = doSpreadAtomic(sampVal);
-      }
-      return sampVal;
-    }
-
-    // Atomic path for noise and crackle oscillators
-    if (isNoise || isCrackle) {
-      uint32_t cachedIncrement = __atomic_load_n(&phase_increment_fractional, __ATOMIC_RELAXED);
-      int16_t* cachedBandPtr = (int16_t*)__atomic_load_n((uintptr_t*)&bandPtr, __ATOMIC_RELAXED);
-
       if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
 
-      uint32_t myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
+      uint32_t myPhase = advanceOwnedPhase(cachedIncrement);
 
       int idx;
       if (isCrackle) {
@@ -282,7 +292,7 @@ public:
       sampVal = cachedBandPtr[idx];
 
       if (spreadActive) {
-        sampVal = doSpreadAtomic(sampVal);
+        sampVal = doSpread(sampVal);
       }
       return sampVal;
     }
@@ -291,7 +301,7 @@ public:
     // Non-atomic fallback for single-core platforms
     int idx = (isNoise && !isCrackle)
                 ? noiseTableIndex(phase_fractional)
-                : (phase_fractional >> 16);
+                : ((phase_fractional >> 16) & (TABLE_SIZE - 1));
     sampVal = !isNoise && !isCrackle && bandPtr == waveTable
         ? pulseLinear(bandPtr, phase_fractional) : bandPtr[idx];
     incrementPhase();
@@ -301,75 +311,11 @@ public:
     return sampVal;
 	}
 
+public:
   /** Return the next sample without an atomic phase advance.
-   * Use only when exactly one audio core owns this oscillator's render state,
-   * such as a voice assigned with audioPartitionOffset()/Stride(). Control-rate
-   * setFreq()/setPitch() changes remain safe: the frequency seqlock still gives
-   * this method a consistent wavetable-band pointer and phase increment.
+   * Compatibility alias for next(), which uses the audio owner’s phase state.
    */
-  inline int16_t nextUnlocked() {
-    if (isDC) return MAX_16;
-    if (pulseWidthEnabled()) return renderPulseWidth(0, true);
-    int32_t sampVal;
-
-    #if IS_ESP32() || IS_RP2040()
-    uint32_t cachedIncrement;
-    int16_t* cachedBandPtr;
-    readFrequencySnapshot(cachedIncrement, cachedBandPtr);
-    #else
-    uint32_t cachedIncrement = phase_increment_fractional;
-    int16_t* cachedBandPtr = bandPtr;
-    #endif
-
-    if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
-
-    if (isSandH) {
-      uint32_t oldPhase = phase_fractional;
-      uint32_t newPhase = oldPhase + cachedIncrement;
-      phase_fractional = newPhase & TABLE_SIZE_FP_MASK;
-      if ((oldPhase & ~TABLE_SIZE_FP_MASK) !=
-          (newPhase & ~TABLE_SIZE_FP_MASK)) {
-        sandHValue = cachedBandPtr[audioRandomTableIndex()];
-      }
-      return sandHValue;
-    }
-
-    // Crackle has specialised phase/wrap behaviour.
-    if (isCrackle) {
-      int idx = (phase_fractional >> 16) & (TABLE_SIZE - 1);
-      sampVal = cachedBandPtr[idx];
-      incrementPhase();
-      if (spreadActive) sampVal = doSpread(sampVal);
-      return sampVal;
-    }
-
-    uint32_t myPhase = phase_fractional;
-    phase_fractional = (myPhase + cachedIncrement) & TABLE_SIZE_FP_MASK;
-
-    // Preserve next()'s click-reducing deferred band switch without making the
-    // exclusively owned phase atomic.
-    #if IS_ESP32() || IS_RP2040()
-    int16_t* pending = (int16_t*)__atomic_load_n(
-        (uintptr_t*)&_pendingBandPtr, __ATOMIC_RELAXED);
-    if (pending != nullptr) {
-      int rawIdx = (myPhase >> 16) & (TABLE_SIZE - 1);
-      if (abs(cachedBandPtr[rawIdx]) < (MAX_16 >> 3)) {
-        __atomic_store_n((uintptr_t*)&bandPtr, (uintptr_t)pending,
-                         __ATOMIC_RELAXED);
-        __atomic_store_n((uintptr_t*)&_pendingBandPtr, (uintptr_t)nullptr,
-                         __ATOMIC_RELAXED);
-        cachedBandPtr = pending;
-      }
-    }
-    #endif
-
-    int idx = isNoise ? noiseTableIndex(myPhase)
-                      : ((myPhase >> 16) & (TABLE_SIZE - 1));
-    sampVal = !isNoise && cachedBandPtr == waveTable
-        ? pulseLinear(cachedBandPtr, myPhase) : cachedBandPtr[idx];
-    if (spreadActive) sampVal = doSpread(sampVal);
-    return sampVal;
-  }
+  inline int16_t nextUnlocked() { return next(); }
 
   /** Updates the phase and returns the next sample with interpolation.
    * Uses cubic interpolation above 831 Hz and linear interpolation below it.
@@ -379,12 +325,13 @@ public:
    */
   inline
   int16_t next2() {
+    applyPendingPhase();
     if (isDC) return MAX_16;
     if (pulseWidthEnabled()) return renderPulseWidth();
     int32_t sampVal;
     int idx;
 
-    // Fast path: atomic phase increment for thread-safe dual-core operation
+    // Read published parameters and advance the renderer’s phase.
     #if IS_ESP32() || IS_RP2040()
     if (!isNoise && !isCrackle) {
       uint32_t myPhase;
@@ -399,8 +346,8 @@ public:
         return 0;
       }
 
-      // Atomic fetch-and-add: each core gets a unique phase value
-      myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
+      // Advance the audio owner’s phase.
+      myPhase = advanceOwnedPhase(cachedIncrement);
       cachedBandPtr = applyPendingBand(cachedBandPtr, myPhase);
       idx = (myPhase >> 16) & (TABLE_SIZE - 1);
 
@@ -432,7 +379,7 @@ public:
       }
 
       if (spreadActive) {
-        sampVal = doSpreadAtomic(sampVal);
+        sampVal = doSpread(sampVal);
       }
       return sampVal;
     }
@@ -545,6 +492,8 @@ public:
    */
   inline uint32_t getPhaseRaw() const {
     #if IS_ESP32() || IS_RP2040()
+    const uint32_t pending = _pendingPhase.load(std::memory_order_acquire);
+    if (pending != UINT32_MAX) return pending;
     return __atomic_load_n(&phase_fractional, __ATOMIC_RELAXED) & TABLE_SIZE_FP_MASK;
     #else
     return phase_fractional & TABLE_SIZE_FP_MASK;
@@ -561,14 +510,12 @@ public:
   }
 
   /** Reset the base and spread phases to a wrapped 16.16 position.
-   * Call from the oscillator's rendering task for deterministic sync timing.
+   * The next rendered sample consumes the reset. A phase query sees it immediately.
    */
   inline void setPhaseRaw(uint32_t phase) {
     phase &= TABLE_SIZE_FP_MASK;
     #if IS_ESP32() || IS_RP2040()
-    __atomic_store_n(&phase_fractional, phase, __ATOMIC_RELAXED);
-    __atomic_store_n(&phase_fractional_s1, phase, __ATOMIC_RELAXED);
-    __atomic_store_n(&phase_fractional_s2, phase, __ATOMIC_RELAXED);
+    _pendingPhase.store(phase, std::memory_order_release);
     #else
     phase_fractional = phase;
     phase_fractional_s1 = phase;
@@ -587,6 +534,13 @@ public:
   */
 	inline
   void setSpread(float newVal) {
+    #if IS_ESP32() || IS_RP2040()
+    _spreadSequence.fetch_add(1, std::memory_order_acq_rel);
+    _spreadRatio1.store(1.0f + newVal, std::memory_order_relaxed);
+    _spreadRatio2.store(1.0f - newVal * 0.5002f, std::memory_order_relaxed);
+    _spreadEnabled.store(newVal > 0, std::memory_order_relaxed);
+    _spreadSequence.fetch_add(1, std::memory_order_release);
+    #else
     spread1 = 1.0f + newVal;
     spread2 = 1.0f - newVal * 0.5002;
     if (newVal > 0) {
@@ -607,6 +561,7 @@ public:
       phase_increment_fractional_s1 = currentIncrement;
       phase_increment_fractional_s2 = currentIncrement;
     }
+    #endif
 	}
 
   /** Set the spread value of each detuned Oscilator instance. Ranges > 0 
@@ -615,13 +570,32 @@ public:
    */
 	inline
   void setSpread(int val1, int val2) {
+    #if IS_ESP32() || IS_RP2040()
+    _spreadSequence.fetch_add(1, std::memory_order_acq_rel);
+    _spreadRatio1.store(intervalRatios[val1 + 12], std::memory_order_relaxed);
+    _spreadRatio2.store(intervalRatios[val2 + 12], std::memory_order_relaxed);
+    _spreadSequence.fetch_add(1, std::memory_order_release);
+    #else
 		spread1 = intervalRatios[val1 + 12]; //intervalFreq(frequency, val1);
     spread2 = intervalRatios[val2 + 12]; //intervalFreq(frequency, val2);
+    #endif
 	}
+
+  /** Set the blend between the base and spread sounds (0..1024, default 1024).
+   * Ramp this on the audio owner for click-free transitions. Use setSpread(0)
+   * after fading out to stop rendering the extra phases.
+   */
+  inline void setSpreadMixQ10(uint16_t mix) {
+    spreadMixQ10 = mix < 1024 ? mix : 1024;
+  }
 
   /** Return the spread value of the Oscil. */
   float getSpread() {
-    return spread1 - 1.0;
+    #if IS_ESP32() || IS_RP2040()
+    return _spreadRatio1.load(std::memory_order_relaxed) - 1.0f;
+    #else
+    return spread1 - 1.0f;
+    #endif
   }
 
   /** Return the current value of the Oscil. */
@@ -652,6 +626,7 @@ public:
    */
   inline int16_t nextMorphQ10(int16_t * secondWaveTable,
                               uint16_t morphAmountQ10) {
+    applyPendingPhase();
     const int intMorphAmount = morphAmountQ10 > 1024 ? 1024 : morphAmountQ10;
     if (pulseWidthEnabled()) return renderPulseWidth(0, false, false,
         secondWaveTable, intMorphAmount);
@@ -659,10 +634,11 @@ public:
     int32_t sampVal;
     #if IS_ESP32() || IS_RP2040()
     {
-      uint32_t cachedIncrement = __atomic_load_n(&phase_increment_fractional, __ATOMIC_RELAXED);
-      int16_t* cachedBandPtr = (int16_t*)__atomic_load_n((uintptr_t*)&bandPtr, __ATOMIC_RELAXED);
+      uint32_t cachedIncrement;
+      int16_t* cachedBandPtr;
+      readFrequencySnapshot(cachedIncrement, cachedBandPtr);
       if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
-      uint32_t myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
+      uint32_t myPhase = advanceOwnedPhase(cachedIncrement);
       cachedBandPtr = applyPendingBand(cachedBandPtr, myPhase);
       int idx = (myPhase >> 16) & (TABLE_SIZE - 1);
       int bandOffset = (int)(cachedBandPtr - waveTable);
@@ -679,13 +655,13 @@ public:
         sampVal2 = secondWaveTable[bandOffset + idx];
       }
       if (intMorphAmount >= 1024) {
-        if (spreadActive) sampVal2 = doSpreadAtomic(sampVal2);
+        if (spreadActive) sampVal2 = doSpread(sampVal2);
         return (int16_t)sampVal2;
       }
       int32_t sampVal1 = cachedBandPtr[idx];
       sampVal = sampVal1 + (((sampVal2 - sampVal1) * intMorphAmount) >> 10);
       if (spreadActive) {
-        sampVal = doSpreadAtomic(sampVal);
+        sampVal = doSpread(sampVal);
       }
       return sampVal;
     }
@@ -695,9 +671,9 @@ public:
     int bandOffset = (int)(bandPtr - waveTable);
     int32_t sampVal2;
     if (isSandH && isNoise) {
-      phase_fractional += phase_increment_fractional;
+      storeOwnedPhase(phase_fractional + phase_increment_fractional);
       if (phase_fractional >= TABLE_SIZE_FP_CONST) {
-        phase_fractional &= TABLE_SIZE_FP_MASK;
+        storeOwnedPhase(phase_fractional & TABLE_SIZE_FP_MASK);
         sandHValue = secondWaveTable[bandOffset + audioRandomTableIndex()];
       }
       sampVal2 = sandHValue;
@@ -739,6 +715,7 @@ public:
   */
 	inline
   int16_t currentMorph(int16_t * secondWaveTable, float morphAmount) {
+    applyPendingPhase();
     if (pulseWidthEnabled()) return renderPulseWidth(0, true, false,
         secondWaveTable, morphAmountToQ10(morphAmount), false);
     if (morphAmount <= 0) {
@@ -769,7 +746,7 @@ public:
       sampVal = sampVal1 + (((sampVal2 - sampVal1) * intMorphAmount) >> 10);
       prevSampVal = sampVal;
       if (spreadActive) {
-        sampVal = doSpreadAtomic(sampVal);
+        sampVal = doSpread(sampVal);
       }
       return sampVal;
     }
@@ -801,6 +778,7 @@ public:
   */
 	inline
   int16_t nextWTrans(int16_t * secondWaveTable, float windowSize, bool duel, bool invert) {
+    applyPendingPhase();
     if (pulseWidthEnabled()) return renderPulseWidthWindow(0,
         secondWaveTable, windowSize, duel, invert);
     // see https://dove-audio.com/wtf-module/
@@ -811,7 +789,7 @@ public:
     int portion14 = quarterTable * windowSize;
     int32_t sampVal = 0;
     const int windowBandOffset = frequency > 1975.5332f ? TABLE_SIZE * 3 : 0;
-    int phaseIdx = phase_fractional >> 16; // 16.16: extract integer index for comparisons
+    int phaseIdx = (phase_fractional >> 16) & (TABLE_SIZE - 1); // 16.16: extract integer index for comparisons
     if (duel) {
       if (phaseIdx < (quarterTable - portion14) || (phaseIdx > (quarterTable + portion14) &&
           phaseIdx < (threeQuarterTable - portion14)) || phaseIdx > (threeQuarterTable + portion14)) {
@@ -834,9 +812,9 @@ public:
         if (invert) sampVal *= -1;
         if (spreadActive) {
           int32_t spreadSamp1 = secondWaveTable[windowBandOffset + phaseIdx];
-          sampVal = (sampVal + spreadSamp1)>>1;
-          int32_t spreadSamp2 = secondWaveTable[windowBandOffset + phaseIdx];
-          sampVal = (sampVal + spreadSamp2)>>1;
+          const int32_t partial = (sampVal + spreadSamp1) >> 1;
+          const int32_t spreadSamp2 = secondWaveTable[windowBandOffset + phaseIdx];
+          sampVal = mixSpreadSample(sampVal, (partial + spreadSamp2) >> 1);
           incrementSpreadPhase();
         }
       }
@@ -861,9 +839,9 @@ public:
         if (invert) sampVal *= -1;
         if (spreadActive) {
           int32_t spreadSamp1 = secondWaveTable[windowBandOffset + phaseIdx];
-          sampVal = (sampVal + spreadSamp1)>>1;
-          int32_t spreadSamp2 = secondWaveTable[windowBandOffset + phaseIdx];
-          sampVal = (sampVal + spreadSamp2)>>1;
+          const int32_t partial = (sampVal + spreadSamp1) >> 1;
+          const int32_t spreadSamp2 = secondWaveTable[windowBandOffset + phaseIdx];
+          sampVal = mixSpreadSample(sampVal, (partial + spreadSamp2) >> 1);
           incrementSpreadPhase();
         }
       }
@@ -890,6 +868,7 @@ public:
    */
   inline int16_t phMod(int16_t modulator, float modIndex,
                        bool singleOwner = false, bool depthClamped = false) {
+    applyPendingPhase();
     // Anti-aliasing: clamp modIndex to depth_max = 9000 / (freq * cmRatio)
     if (!depthClamped) {
       float dMax = _cachedDepthMax;
@@ -903,40 +882,20 @@ public:
 
     #if IS_ESP32() || IS_RP2040()
     if (!isNoise && !isCrackle) {
-      // Atomic path: each core gets a unique phase value (matches next() pattern)
+      // The audio renderer owns phase advancement.
       // ACQUIRE on increment synchronizes-with setFreq()'s RELEASE store.
       uint32_t cachedIncrement;
       int16_t* cachedBandPtr;
-      if (singleOwner) readFrequencySnapshot(cachedIncrement, cachedBandPtr);
-      else {
-        cachedIncrement = __atomic_load_n(&phase_increment_fractional, __ATOMIC_ACQUIRE);
-        cachedBandPtr = (int16_t*)__atomic_load_n((uintptr_t*)&bandPtr, __ATOMIC_RELAXED);
-      }
+      readFrequencySnapshot(cachedIncrement, cachedBandPtr);
 
       if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
 
-      uint32_t myPhase;
-      if (singleOwner) {
-        myPhase = __atomic_load_n(&phase_fractional, __ATOMIC_RELAXED);
-        __atomic_store_n(&phase_fractional, myPhase + cachedIncrement, __ATOMIC_RELAXED);
-      } else {
-        myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
-      }
+      uint32_t myPhase = advanceOwnedPhase(cachedIncrement);
 
       // Apply deferred band change at a zero crossing of the raw (unmodulated) phase.
       // All band variants share the same zero crossings, so the switch is seamless:
       // cachedBandPtr[rawIdx] ≈ 0 → modOffset ≈ 0 → no discontinuity in carrier output.
-      {
-        int16_t* pb = (int16_t*)__atomic_load_n((uintptr_t*)&_pendingBandPtr, __ATOMIC_RELAXED);
-        if (pb != nullptr) {
-          int rawIdx = (myPhase >> 16) & (TABLE_SIZE - 1);
-          if (abs(cachedBandPtr[rawIdx]) < (MAX_16 >> 3)) {
-            __atomic_store_n((uintptr_t*)&bandPtr, (uintptr_t)pb, __ATOMIC_RELAXED);
-            __atomic_store_n((uintptr_t*)&_pendingBandPtr, (uintptr_t)nullptr, __ATOMIC_RELAXED);
-            cachedBandPtr = pb;
-          }
-        }
-      }
+      cachedBandPtr = applyPendingBand(cachedBandPtr, myPhase);
 
       // Add modulation offset to this core's phase
       uint32_t p = myPhase + modOffset;
@@ -949,7 +908,7 @@ public:
       int32_t sampVal = s0 + (((s1 - s0) * frac) >> 10);
 
       if (spreadActive) {
-        sampVal = doSpreadAtomic(sampVal);
+        sampVal = doSpread(sampVal);
       }
       return sampVal;
     }
@@ -996,7 +955,12 @@ public:
    * @param modulator - The next sample from the modulating waveform (int16_t)
    * @param modIndexScaled - Pre-scaled mod index: (int32_t)(modIndex * 2048.0f)
    */
-  inline int16_t phModInt(int16_t modulator, int32_t modIndexScaled) {
+  inline
+  #if defined(IRAM_ATTR)
+  __attribute__((always_inline))
+  #endif
+  int16_t phModInt(int16_t modulator, int32_t modIndexScaled) {
+    applyPendingPhase();
     // Anti-aliasing: clamp pre-scaled modIndex to depth_max * 2048
     int32_t dMaxScaled = _cachedDepthMaxScaled;
     if (modIndexScaled > dMaxScaled) modIndexScaled = dMaxScaled;
@@ -1008,12 +972,13 @@ public:
     #if IS_ESP32() || IS_RP2040()
     if (!isNoise && !isCrackle) {
       // ACQUIRE on increment synchronizes-with setFreq()'s RELEASE store.
-      uint32_t cachedIncrement = __atomic_load_n(&phase_increment_fractional, __ATOMIC_ACQUIRE);
-      int16_t* cachedBandPtr = (int16_t*)__atomic_load_n((uintptr_t*)&bandPtr, __ATOMIC_RELAXED);
+      uint32_t cachedIncrement;
+      int16_t* cachedBandPtr;
+      readFrequencySnapshot(cachedIncrement, cachedBandPtr);
 
       if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
 
-      uint32_t myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
+      uint32_t myPhase = advanceOwnedPhase(cachedIncrement);
       cachedBandPtr = applyPendingBand(cachedBandPtr, myPhase);
       uint32_t p = myPhase + modOffset;
 
@@ -1025,7 +990,7 @@ public:
       int32_t sampVal = s0 + (((s1 - s0) * frac) >> 10);
 
       if (spreadActive) {
-        sampVal = doSpreadAtomic(sampVal);
+        sampVal = doSpread(sampVal);
       }
       return sampVal;
     }
@@ -1049,51 +1014,10 @@ public:
   }
 
   /** Integer phase modulation without an atomic carrier-phase advance.
-   * Use only for an oscillator exclusively owned by the calling audio core.
+   * Compatibility alias for phModInt().
    */
-  inline int16_t phModIntUnlocked(int16_t modulator,
-                                  int32_t modIndexScaled) {
-    int32_t dMaxScaled = _cachedDepthMaxScaled;
-    if (modIndexScaled > dMaxScaled) modIndexScaled = dMaxScaled;
-
-    uint32_t modOffset = integerPhaseOffset(modulator, modIndexScaled);
-    if (pulseWidthEnabled()) return renderPulseWidth(modOffset, true);
-
-    #if IS_ESP32() || IS_RP2040()
-    uint32_t cachedIncrement;
-    int16_t* cachedBandPtr;
-    readFrequencySnapshot(cachedIncrement, cachedBandPtr);
-    #else
-    uint32_t cachedIncrement = phase_increment_fractional;
-    int16_t* cachedBandPtr = bandPtr;
-    #endif
-
-    if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
-    if (isNoise || isCrackle) {
-      uint32_t p = phase_fractional + modOffset;
-      int idx = (p >> 16) & (TABLE_SIZE - 1);
-      int frac = (p >> 6) & 0x3FF;
-      int16_t s0 = cachedBandPtr[idx];
-      int16_t s1 = cachedBandPtr[(idx + 1) & (TABLE_SIZE - 1)];
-      int32_t sampVal = s0 + (((s1 - s0) * frac) >> 10);
-      incrementPhase();
-      if (spreadActive) sampVal = doSpread(sampVal);
-      return sampVal;
-    }
-
-    uint32_t myPhase = phase_fractional;
-    #if IS_ESP32() || IS_RP2040()
-    cachedBandPtr = applyPendingBand(cachedBandPtr, myPhase);
-    #endif
-    phase_fractional = (myPhase + cachedIncrement) & TABLE_SIZE_FP_MASK;
-    uint32_t p = myPhase + modOffset;
-    int idx = (p >> 16) & (TABLE_SIZE - 1);
-    int frac = (p >> 6) & 0x3FF;
-    int16_t s0 = cachedBandPtr[idx];
-    int16_t s1 = cachedBandPtr[(idx + 1) & (TABLE_SIZE - 1)];
-    int32_t sampVal = s0 + (((s1 - s0) * frac) >> 10);
-    if (spreadActive) sampVal = doSpread(sampVal);
-    return sampVal;
+  inline int16_t phModIntUnlocked(int16_t modulator, int32_t modIndexScaled) {
+    return phModInt(modulator, modIndexScaled);
   }
 
   /** Phase Modulation with wavetable morphing (FM + Morph)
@@ -1113,6 +1037,7 @@ public:
                                int16_t * secondWaveTable,
                                uint16_t morphAmountQ10,
                                bool singleOwner = false, bool depthClamped = false) {
+    applyPendingPhase();
     const int intMorphAmount = morphAmountQ10 > 1024 ? 1024 : morphAmountQ10;
     if (intMorphAmount == 0) return phMod(modulator, modIndex, singleOwner, depthClamped);
 
@@ -1125,19 +1050,9 @@ public:
       {
         uint32_t cachedIncrement;
         int16_t* cachedBandPtr;
-        if (singleOwner) readFrequencySnapshot(cachedIncrement, cachedBandPtr);
-        else {
-          cachedIncrement = __atomic_load_n(&phase_increment_fractional, __ATOMIC_RELAXED);
-          cachedBandPtr = (int16_t*)__atomic_load_n((uintptr_t*)&bandPtr, __ATOMIC_RELAXED);
-        }
+        readFrequencySnapshot(cachedIncrement, cachedBandPtr);
         if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
-        uint32_t myPhase;
-        if (singleOwner) {
-          myPhase = __atomic_load_n(&phase_fractional, __ATOMIC_RELAXED);
-          __atomic_store_n(&phase_fractional, myPhase + cachedIncrement, __ATOMIC_RELAXED);
-        } else {
-          myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
-        }
+        uint32_t myPhase = advanceOwnedPhase(cachedIncrement);
         cachedBandPtr = applyPendingBand(cachedBandPtr, myPhase);
         const int bandOffset = (int)(cachedBandPtr - waveTable);
         if (isSandH) {
@@ -1151,16 +1066,16 @@ public:
           noiseSample = secondWaveTable[bandOffset +
                                         audioRandomTableIndex()];
         }
-        if (spreadActive) noiseSample = doSpreadAtomic(noiseSample);
+        if (spreadActive) noiseSample = doSpread(noiseSample);
         return (int16_t)noiseSample;
       }
       #else
       {
         const int bandOffset = (int)(bandPtr - waveTable);
         if (isSandH) {
-          phase_fractional += phase_increment_fractional;
+          storeOwnedPhase(phase_fractional + phase_increment_fractional);
           if (phase_fractional >= TABLE_SIZE_FP_CONST) {
-            phase_fractional &= TABLE_SIZE_FP_MASK;
+            storeOwnedPhase(phase_fractional & TABLE_SIZE_FP_MASK);
             sandHValue = secondWaveTable[bandOffset +
                                          audioRandomTableIndex()];
           }
@@ -1190,19 +1105,9 @@ public:
     {
       uint32_t cachedIncrement;
       int16_t* cachedBandPtr;
-      if (singleOwner) readFrequencySnapshot(cachedIncrement, cachedBandPtr);
-      else {
-        cachedIncrement = __atomic_load_n(&phase_increment_fractional, __ATOMIC_RELAXED);
-        cachedBandPtr = (int16_t*)__atomic_load_n((uintptr_t*)&bandPtr, __ATOMIC_RELAXED);
-      }
+      readFrequencySnapshot(cachedIncrement, cachedBandPtr);
       if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
-      uint32_t myPhase;
-      if (singleOwner) {
-        myPhase = __atomic_load_n(&phase_fractional, __ATOMIC_RELAXED);
-        __atomic_store_n(&phase_fractional, myPhase + cachedIncrement, __ATOMIC_RELAXED);
-      } else {
-        myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
-      }
+      uint32_t myPhase = advanceOwnedPhase(cachedIncrement);
       cachedBandPtr = applyPendingBand(cachedBandPtr, myPhase);
       uint32_t p = myPhase + modOffset;
       int idx = (p >> 16) & (TABLE_SIZE - 1);
@@ -1220,13 +1125,13 @@ public:
         sampVal2 = secondWaveTable[bandOffset + idx];
       }
       if (intMorphAmount >= 1024) {
-        if (spreadActive) sampVal2 = doSpreadAtomic(sampVal2);
+        if (spreadActive) sampVal2 = doSpread(sampVal2);
         return sampVal2;
       }
       int32_t sampVal1 = cachedBandPtr[idx];
       int32_t sampVal = sampVal1 + (((sampVal2 - sampVal1) * intMorphAmount) >> 10);
       if (spreadActive) {
-        sampVal = doSpreadAtomic(sampVal);
+        sampVal = doSpread(sampVal);
       }
       return sampVal;
     }
@@ -1237,9 +1142,9 @@ public:
     int bandOffset = (int)(bandPtr - waveTable);
     int32_t sampVal2;
     if (isSandH && isNoise) {
-      phase_fractional += phase_increment_fractional;
+      storeOwnedPhase(phase_fractional + phase_increment_fractional);
       if (phase_fractional >= TABLE_SIZE_FP_CONST) {
-        phase_fractional &= TABLE_SIZE_FP_MASK;
+        storeOwnedPhase(phase_fractional & TABLE_SIZE_FP_MASK);
         sandHValue = secondWaveTable[bandOffset + audioRandomTableIndex()];
       }
       sampVal2 = sandHValue;
@@ -1310,6 +1215,7 @@ public:
    * @param invert - Invert the second wavetable in window regions
    */
   inline int16_t phModWTrans(int16_t modulator, float modIndex, int16_t * secondWaveTable, float windowSize, bool duel, bool invert) {
+    applyPendingPhase();
     // Anti-aliasing: clamp modIndex to depth_max = 9000 / (freq * cmRatio)
     float dMax = _cachedDepthMax;
     if (modIndex > dMax) modIndex = dMax;
@@ -1320,10 +1226,11 @@ public:
     // Advance phase and compute modulated phase position
     #if IS_ESP32() || IS_RP2040()
     {
-      uint32_t cachedIncrement = __atomic_load_n(&phase_increment_fractional, __ATOMIC_RELAXED);
-      int16_t* cachedBandPtr = (int16_t*)__atomic_load_n((uintptr_t*)&bandPtr, __ATOMIC_RELAXED);
+      uint32_t cachedIncrement;
+      int16_t* cachedBandPtr;
+      readFrequencySnapshot(cachedIncrement, cachedBandPtr);
       if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
-      uint32_t myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
+      uint32_t myPhase = advanceOwnedPhase(cachedIncrement);
       cachedBandPtr = applyPendingBand(cachedBandPtr, myPhase);
       uint32_t p = myPhase + modOffset;
       int phaseIdx = (p >> 16) & (TABLE_SIZE - 1);
@@ -1355,7 +1262,7 @@ public:
       sampVal = (sampVal + prevSampVal) >> 1;
       prevSampVal = sampVal;
       if (spreadActive) {
-        sampVal = doSpreadAtomic(sampVal);
+        sampVal = doSpread(sampVal);
       }
       return sampVal;
     }
@@ -1394,9 +1301,9 @@ public:
         if (invert) sampVal *= -1;
         if (spreadActive) {
           int32_t spreadSamp1 = secondWaveTable[windowBandOffset + phaseIdx];
-          sampVal = (sampVal + spreadSamp1) >> 1;
-          int32_t spreadSamp2 = secondWaveTable[windowBandOffset + phaseIdx];
-          sampVal = (sampVal + spreadSamp2) >> 1;
+          const int32_t partial = (sampVal + spreadSamp1) >> 1;
+          const int32_t spreadSamp2 = secondWaveTable[windowBandOffset + phaseIdx];
+          sampVal = mixSpreadSample(sampVal, (partial + spreadSamp2) >> 1);
           incrementSpreadPhase();
         }
       }
@@ -1421,9 +1328,9 @@ public:
         if (invert) sampVal *= -1;
         if (spreadActive) {
           int32_t spreadSamp1 = secondWaveTable[windowBandOffset + phaseIdx];
-          sampVal = (sampVal + spreadSamp1) >> 1;
-          int32_t spreadSamp2 = secondWaveTable[windowBandOffset + phaseIdx];
-          sampVal = (sampVal + spreadSamp2) >> 1;
+          const int32_t partial = (sampVal + spreadSamp1) >> 1;
+          const int32_t spreadSamp2 = secondWaveTable[windowBandOffset + phaseIdx];
+          sampVal = mixSpreadSample(sampVal, (partial + spreadSamp2) >> 1);
           incrementSpreadPhase();
         }
       }
@@ -1457,55 +1364,18 @@ public:
     return phMod(modulator, cachedModIndexF);
   }
 
-  /** Phase Modulation with atomically paired modulator advance (dual-core safe)
-   *
-   * Mirrors phModInt(Osc& modOsc, int32_t) — use when modIndex is a runtime float
-   * rather than a pre-scaled integer. On dual-core platforms, ensures modOsc.next()
-   * and the carrier phase advance are treated as an atomic pair.
-   *
-   * @param modOsc    - The modulator oscillator (advanced atomically with carrier)
-   * @param modIndex  - Modulation depth, 0.0 to ~10.0 typical
-   */
+  /** Phase modulation of an oscillator pair owned by one renderer. */
   inline int16_t phMod(Osc& modOsc, float modIndex) {
-    // If C:M ratio wasn't set explicitly, derive depth_max from the modulator's
-    // own frequency: ratio = modOsc.freq / carrier.freq, so the cap simplifies to
-    // depth_max = 9000 / modOsc.freq. Pre-clamp here; the inner phMod still runs
-    // its own clamp against the cached cap (using ratio=1 default), so the final
-    // modIndex is the tighter of the two — strictly safer for anti-aliasing.
     if (!_cmRatioSet) {
       float modFreq = modOsc.getFreq();
       if (modFreq < 1.0f) modFreq = 1.0f;
       float dMax = 9000.0f / modFreq;
       if (modIndex > dMax) modIndex = dMax;
     }
-    #if IS_ESP32() || IS_RP2040()
-    int16_t result;
-    M16_ATOMIC_GUARD_BLOCKING(_pairLock, {
-      result = phMod(modOsc.next(), modIndex);
-    });
-    return result;
-    #else
     return phMod(modOsc.next(), modIndex);
-    #endif
   }
 
-  /** Phase Modulation with atomically paired modulator advance (dual-core safe)
-   *
-   * Use this overload instead of phModInt(int16_t, int32_t) when both the carrier
-   * and modulator oscillators are shared between dual-core audio callbacks. It
-   * guarantees that fmOsc.next() and the carrier phase advance happen as an atomic
-   * pair — preventing the interleaving race where one core picks up the wrong
-   * modulator sample relative to its carrier phase, causing FM discontinuities.
-   *
-   * Lock hold time is ~2 atomic fetch_add operations, so spinning is safe.
-   *
-   * Usage:
-   *   // Instead of: carrier.phModInt(modOsc.next(), scaledIdx)
-   *   carrier.phModInt(modOsc, scaledIdx)
-   *
-   * @param modOsc         - The modulator oscillator (advanced atomically with carrier)
-   * @param modIndexScaled - Pre-scaled mod index: (int32_t)(modIndex * 2048.0f)
-   */
+  /** Integer phase modulation of an oscillator pair owned by one renderer. */
   inline int16_t phModInt(Osc& modOsc, int32_t modIndexScaled) {
     // Auto-derive depth cap from modulator freq when C:M ratio wasn't explicitly set.
     // See phMod(Osc&, float) for rationale.
@@ -1515,20 +1385,11 @@ public:
       int32_t dMaxScaled = scaledDepthLimit(9000.0f / modFreq);
       if (modIndexScaled > dMaxScaled) modIndexScaled = dMaxScaled;
     }
-    #if IS_ESP32() || IS_RP2040()
-    int16_t result;
-    M16_ATOMIC_GUARD_BLOCKING(_pairLock, {
-      result = phModInt(modOsc.next(), modIndexScaled);
-    });
-    return result;
-    #else
     return phModInt(modOsc.next(), modIndexScaled);
-    #endif
   }
 
   /** Paired integer phase modulation for an exclusively owned voice pair.
-   * Unlike phModInt(Osc&, ...), this performs no pair lock or atomic phase
-   * fetch-add. Both carrier and modulator must belong to this audio core.
+   * Compatibility alias. Both oscillators belong to the same audio renderer.
    */
   inline int16_t phModIntUnlocked(Osc& modOsc, int32_t modIndexScaled) {
     if (!_cmRatioSet) {
@@ -1546,6 +1407,7 @@ public:
    * @param modIndex - Modulation depth, 0.0 to ~10.0 typical
    */
   inline int16_t phMod2(int16_t modulator, float modIndex) {
+    applyPendingPhase();
     // Anti-aliasing: clamp modIndex to depth_max = 9000 / (freq * cmRatio)
     float dMax = _cachedDepthMax;
     if (modIndex > dMax) modIndex = dMax;
@@ -1556,13 +1418,14 @@ public:
 
     #if IS_ESP32() || IS_RP2040()
     if (!isNoise && !isCrackle) {
-      // Atomic path: advance full increment atomically, compute two lookups from it
-      uint32_t cachedIncrement = __atomic_load_n(&phase_increment_fractional, __ATOMIC_RELAXED);
-      int16_t* cachedBandPtr = (int16_t*)__atomic_load_n((uintptr_t*)&bandPtr, __ATOMIC_RELAXED);
+      // Advance the full increment and compute two lookups from it
+      uint32_t cachedIncrement;
+      int16_t* cachedBandPtr;
+      readFrequencySnapshot(cachedIncrement, cachedBandPtr);
 
       if (cachedBandPtr == nullptr || cachedIncrement == 0) return 0;
 
-      uint32_t myPhase = __atomic_fetch_add(&phase_fractional, cachedIncrement, __ATOMIC_RELAXED);
+      uint32_t myPhase = advanceOwnedPhase(cachedIncrement);
       cachedBandPtr = applyPendingBand(cachedBandPtr, myPhase);
       uint32_t halfInc = cachedIncrement >> 1;
 
@@ -1585,7 +1448,7 @@ public:
       int32_t sampVal = (samp1 + samp2) >> 1;
 
       if (spreadActive) {
-        sampVal = doSpreadAtomic(sampVal);
+        sampVal = doSpread(sampVal);
       }
       return sampVal;
     }
@@ -1603,8 +1466,8 @@ public:
     int32_t samp1 = s0 + (((s1 - s0) * frac1) >> 10);
 
     // Advance phase by half increment
-    phase_fractional += halfInc;
-    phase_fractional &= TABLE_SIZE_FP_MASK;
+    storeOwnedPhase(phase_fractional + halfInc);
+    storeOwnedPhase(phase_fractional & TABLE_SIZE_FP_MASK);
 
     // --- Sample 2: at half-step advanced phase ---
     uint32_t p2 = phase_fractional + modOffset;
@@ -1615,8 +1478,8 @@ public:
     int32_t samp2 = s0 + (((s1 - s0) * frac2) >> 10);
 
     // Advance phase by remaining half increment
-    phase_fractional += halfInc;
-    phase_fractional &= TABLE_SIZE_FP_MASK;
+    storeOwnedPhase(phase_fractional + halfInc);
+    storeOwnedPhase(phase_fractional & TABLE_SIZE_FP_MASK);
 
     // Average the two samples (simple 2-tap lowpass)
     int32_t sampVal = (samp1 + samp2) >> 1;
@@ -1638,6 +1501,7 @@ public:
   */
   inline
   int16_t ringMod(int audioIn) {
+    applyPendingPhase();
     if (pulseWidthEnabled()) {
       uint32_t phase, increment;
       if (!beginPulseWidth(phase, increment, false, true)) return 0;
@@ -1645,7 +1509,7 @@ public:
       return finishPulseWidth((sample * audioIn) >> 15, true);
     }
     incrementPhase();
-    int idx = phase_fractional >> 16; // 16.16 fixed-point
+    int idx = (phase_fractional >> 16) & (TABLE_SIZE - 1); // 16.16 fixed-point
     int32_t currSamp = waveTable[idx];
     int16_t sampVal = (currSamp * audioIn)>>15;
     if (spreadActive) {
@@ -1661,7 +1525,8 @@ public:
    */
   inline
   int16_t particle(float thresh) {
-    int idx = phase_fractional >> 16; // 16.16 fixed-point
+    applyPendingPhase();
+    int idx = (phase_fractional >> 16) & (TABLE_SIZE - 1); // 16.16 fixed-point
     int32_t noiseVal = waveTable[idx];
     if (noiseVal > (MAX_16 * thresh)) {
       particleEnv = noiseVal - (MAX_16 - noiseVal) - (MAX_16 - noiseVal);
@@ -1688,14 +1553,15 @@ public:
    */
   inline
   int16_t feedback(int32_t modIndex) {
+    applyPendingPhase();
     // Read feedback sample using 16.16 index
     int16_t y = waveTable[feedback_phase_fractional >> 16] >> 3;
     int16_t s = waveTable[y & (TABLE_SIZE - 1)];
     // Calculate feedback offset and convert to 16.16
     int32_t f_fp = ((modIndex * (int32_t)s) >> 16) << 16;
     // Update phase with feedback (signed arithmetic then fast wrap)
-    phase_fractional = (uint32_t)((int32_t)phase_fractional + f_fp + (int32_t)phase_increment_fractional);
-    phase_fractional &= TABLE_SIZE_FP_MASK; // Fast wrap
+    storeOwnedPhase(phase_fractional + (uint32_t)f_fp + phase_increment_fractional);
+    storeOwnedPhase(phase_fractional & TABLE_SIZE_FP_MASK); // Fast wrap
     // Increment feedback phase with fast wrap
     feedback_phase_fractional += phase_increment_fractional;
     feedback_phase_fractional &= TABLE_SIZE_FP_MASK;
@@ -1715,7 +1581,7 @@ public:
       setFreq(freq);
 		} else if (freq >= 0 && amnt > 0 && amnt <= 1) {
       float tempFreq = frequency;
-      setFreq(slew(frequency, freq, amnt));
+      setFreq(slew(tempFreq, freq, amnt));
       prevFrequency = tempFreq;
     }
   }
@@ -1774,6 +1640,7 @@ public:
       // Band changes are deferred to the oscillator's next zero crossing (applied in
       // next()/phMod()) to prevent waveform discontinuities in FM cascade chains.
       #if IS_ESP32() || IS_RP2040()
+        _freqSeq.fetch_add(1, std::memory_order_acq_rel);
         {
           if (newBandPtr != currentBandPtr) {
             if (currentBandPtr == nullptr) {
@@ -1783,9 +1650,10 @@ public:
               // Runtime change: defer to next zero crossing to avoid click
               __atomic_store_n((uintptr_t*)&_pendingBandPtr, (uintptr_t)newBandPtr, __ATOMIC_RELAXED);
             }
+          } else {
+            __atomic_store_n((uintptr_t*)&_pendingBandPtr, (uintptr_t)nullptr, __ATOMIC_RELAXED);
           }
         }
-        _freqSeq.fetch_add(1, std::memory_order_acq_rel);  // odd: payload cannot move before this
         __atomic_store_n(&phase_increment_fractional, newIncrement, __ATOMIC_RELAXED);
         _freqSeq.fetch_add(1, std::memory_order_release);  // even = stable
       #else
@@ -1793,6 +1661,7 @@ public:
         phase_increment_fractional = newIncrement;
       #endif
 
+      #if !IS_ESP32() && !IS_RP2040()
       if (spreadActive) {
         // 16.16 spread increments
         phase_increment_fractional_s1 = (uint32_t)(newIncrement * spread1);
@@ -1801,6 +1670,7 @@ public:
         phase_increment_fractional_s1 = newIncrement;
         phase_increment_fractional_s2 = newIncrement;
       }
+      #endif
       cycleLengthPerMS = frequency * 0.001f;
 
       // Anti-aliasing depth cap for phMod variants: depth_max = 9000 / (freq * cmRatio).
@@ -1886,8 +1756,14 @@ public:
   */
 	inline
 	void setPhaseInc(uint32_t phaseinc_fractional) {
-		phase_increment_fractional = phaseinc_fractional;
-	}
+    #if IS_ESP32() || IS_RP2040()
+    _freqSeq.fetch_add(1, std::memory_order_acq_rel);
+    __atomic_store_n(&phase_increment_fractional, phaseinc_fractional, __ATOMIC_RELAXED);
+    _freqSeq.fetch_add(1, std::memory_order_release);
+    #else
+    phase_increment_fractional = phaseinc_fractional;
+    #endif
+  }
 
 	/** Set using noise waveform flag.
   * @val Is true or false
@@ -2288,8 +2164,8 @@ public:
   */
   static void allocateWaveMemory(int16_t** theTable) {
     #if IS_ESP32()
-      // Try PSRAM allocation with size checking
-      *theTable = psramAllocInt16(FULL_TABLE_SIZE, "wavetable");
+      // Prefer internal RAM for a small table; otherwise try PSRAM
+      *theTable = M16MemoryDetail::allocateDspInt16(FULL_TABLE_SIZE, "wavetable");
       if (!*theTable) {
         // Fallback to regular RAM
         *theTable = new int16_t[FULL_TABLE_SIZE];
@@ -2458,19 +2334,17 @@ private:
         if (pending != nullptr)
           __atomic_store_n((uintptr_t*)&bandPtr, (uintptr_t)pending, __ATOMIC_RELAXED);
       }
-      phase = unlocked ? phase_fractional
-                       : __atomic_load_n(&phase_fractional, __ATOMIC_RELAXED);
+      phase = phase_fractional;
       phase &= TABLE_SIZE_FP_MASK;
       if (advance) {
         uint32_t nextPhase = (phase + increment) & TABLE_SIZE_FP_MASK;
-        if (unlocked) phase_fractional = nextPhase;
-        else __atomic_store_n(&phase_fractional, nextPhase, __ATOMIC_RELAXED);
+        storeOwnedPhase(nextPhase);
       }
     #else
       increment = phase_increment_fractional;
       if (bandPtr == nullptr || increment == 0 || waveTable == nullptr) return false;
       phase = phase_fractional & TABLE_SIZE_FP_MASK;
-      if (advance) phase_fractional = (phase + increment) & TABLE_SIZE_FP_MASK;
+      if (advance) storeOwnedPhase((phase + increment) & TABLE_SIZE_FP_MASK);
     #endif
     preparePulseWidth(increment, advance);
     return true;
@@ -2480,7 +2354,8 @@ private:
     if (spreadActive) {
       int32_t a = pulseWidthLookup(waveTable, pulseWidthPhase(phase_fractional_s1));
       int32_t b = pulseWidthLookup(waveTable, pulseWidthPhase(phase_fractional_s2));
-      sample = clip16((sample + ((a * 500) >> 10) + ((b * 500) >> 10)) >> 1);
+      const int32_t wet = clip16((sample + ((a * 500) >> 10) + ((b * 500) >> 10)) >> 1);
+      sample = mixSpreadSample(sample, wet);
       if (advance) incrementSpreadPhase();
     }
     return (int16_t)sample;
@@ -2685,25 +2560,42 @@ private:
     return (uint32_t)((uint64_t)steps << 8);
   }
 
-  // Spinlock for paired modulator+carrier advance (dual-core only).
-  // Used by phModInt(Osc& modOsc, ...) to prevent cross-core phase mismatches.
   #if IS_ESP32() || IS_RP2040()
-  std::atomic<bool> _pairLock{false};
+  std::atomic<uint32_t> _pendingPhase{UINT32_MAX};
   // Seqlock for bandPtr+increment pair — ensures next() always reads a consistent
   // pair even when setFreq() is updating both from the other core.
   // Even = stable; odd = write in progress (bounded readers use their cache).
   std::atomic<uint32_t> _freqSeq{0};
-  // One render context per core, matching M16's audio task ownership. A reader
+  // One cached tuple follows the oscillator's single renderer. A reader
   // must never spin on a preempted lower-priority control writer on this core.
   struct FrequencySnapshot {
     uint32_t increment = 0;
     int16_t* table = nullptr;
+    uint32_t sequence = UINT32_MAX;
   };
-  FrequencySnapshot _renderFrequency[2];
+  FrequencySnapshot _renderFrequency;
   std::atomic<uint32_t> _frequencyReadFallbacks{0};
 
+  #if defined(IRAM_ATTR)
+  __attribute__((always_inline))
+  #endif
   inline void readFrequencySnapshot(uint32_t& increment, int16_t*& table) {
-    FrequencySnapshot& previous = _renderFrequency[_M16_CORE_ID()];
+    FrequencySnapshot& previous = _renderFrequency;
+    const uint32_t sequence = _freqSeq.load(std::memory_order_relaxed);
+    if (!(sequence & 1U) && sequence == previous.sequence &&
+        previous.table == (int16_t*)__atomic_load_n((uintptr_t*)&bandPtr, __ATOMIC_RELAXED)) {
+      increment = previous.increment;
+      table = previous.table;
+      return;
+    }
+    refreshFrequencySnapshot(increment, table);
+  }
+
+  #if defined(IRAM_ATTR)
+  __attribute__((noinline))
+  #endif
+  void refreshFrequencySnapshot(uint32_t& increment, int16_t*& table) {
+    FrequencySnapshot& previous = _renderFrequency;
     for (uint8_t attempt = 0; attempt < 2; ++attempt) {
       uint32_t before = _freqSeq.load(std::memory_order_acquire);
       if (before & 1U) continue;
@@ -2714,6 +2606,7 @@ private:
       if (before == after) {
         previous.increment = nextIncrement;
         previous.table = nextTable;
+        previous.sequence = after;
         increment = nextIncrement;
         table = nextTable;
         return;
@@ -2725,6 +2618,72 @@ private:
   }
 
   #endif
+
+  inline void storeOwnedPhase(uint32_t phase) {
+    #if IS_ESP32() || IS_RP2040()
+    __atomic_store_n(&phase_fractional, phase, __ATOMIC_RELAXED);
+    #else
+    phase_fractional = phase;
+    #endif
+  }
+
+  inline uint32_t advanceOwnedPhase(uint32_t increment) {
+    const uint32_t phase = phase_fractional;
+    storeOwnedPhase(phase + increment);
+    return phase;
+  }
+
+  #if defined(IRAM_ATTR)
+  __attribute__((always_inline))
+  #endif
+  inline void applyPendingPhase() {
+    #if IS_ESP32() || IS_RP2040()
+    if (_pendingPhase.load(std::memory_order_relaxed) != UINT32_MAX ||
+        _spreadSequence.load(std::memory_order_relaxed) != _renderSpreadSequence ||
+        (spreadActive && __atomic_load_n(&phase_increment_fractional, __ATOMIC_RELAXED) !=
+            _renderSpreadIncrement)) applyPendingPhaseAndSpread();
+    #endif
+  }
+
+  #if defined(IRAM_ATTR)
+  __attribute__((noinline))
+  #endif
+  void applyPendingPhaseAndSpread() {
+    #if IS_ESP32() || IS_RP2040()
+    if (_pendingPhase.load(std::memory_order_relaxed) != UINT32_MAX) {
+      const uint32_t phase = _pendingPhase.exchange(UINT32_MAX, std::memory_order_acquire);
+      if (phase != UINT32_MAX) {
+        storeOwnedPhase(phase);
+        phase_fractional_s1 = phase;
+        phase_fractional_s2 = phase;
+      }
+    }
+    const uint32_t spreadSequence = _spreadSequence.load(std::memory_order_relaxed);
+    bool spreadChanged = false;
+    if (!(spreadSequence & 1U) && spreadSequence != _renderSpreadSequence &&
+        spreadSequence == _spreadSequence.load(std::memory_order_acquire)) {
+      const float ratio1 = _spreadRatio1.load(std::memory_order_relaxed);
+      const float ratio2 = _spreadRatio2.load(std::memory_order_relaxed);
+      const bool enabled = _spreadEnabled.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (spreadSequence == _spreadSequence.load(std::memory_order_acquire)) {
+        spread1 = ratio1;
+        spread2 = ratio2;
+        spreadActive = enabled;
+        _renderSpreadSequence = spreadSequence;
+        spreadChanged = true;
+      }
+    }
+    if (spreadActive) {
+      const uint32_t increment = __atomic_load_n(&phase_increment_fractional, __ATOMIC_RELAXED);
+      if (spreadChanged || increment != _renderSpreadIncrement) {
+        phase_increment_fractional_s1 = (uint32_t)(increment * spread1);
+        phase_increment_fractional_s2 = (uint32_t)(increment * spread2);
+        _renderSpreadIncrement = increment;
+      }
+    }
+    #endif
+  }
 
   // 16.16 fixed-point constants (compile-time for efficiency)
   static constexpr uint32_t TABLE_SIZE_FP_CONST = TABLE_SIZE << 16;
@@ -2738,6 +2697,15 @@ private:
   float spread1 = 1.0f;
   float spread2 = 1.0f;
   bool spreadActive = false;
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<uint32_t> _spreadSequence{0};
+  std::atomic<float> _spreadRatio1{1.0f}, _spreadRatio2{1.0f};
+  std::atomic<bool> _spreadEnabled{false};
+  uint32_t _renderSpreadSequence = 0, _renderSpreadIncrement = 0;
+  std::atomic<uint16_t> spreadMixQ10{1024};
+  #else
+  uint16_t spreadMixQ10 = 1024;
+  #endif
   uint32_t phase_fractional_s1 = 0;
   uint32_t phase_fractional_s2 = 0;
   uint32_t phase_increment_fractional_s1 = 1228800; // ~440Hz default
@@ -2768,7 +2736,11 @@ private:
   int32_t _perlinVectorXNextRemainder = 0;
   int32_t _perlinVectorYNextRemainder = 0;
   int _perlinVectorStepSampleRate = 0;
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<float> frequency{440};
+  #else
   float frequency = 440;
+  #endif
   float prevFrequency = 440;
   int16_t prevParticle, particleEnv, particleThreshold = 0.993; //MAX_16 * 0.993;
   float particleEnvReleaseRate = 0.92; // thresh and rate = number of apparent particles
@@ -2777,19 +2749,43 @@ private:
   // Anti-aliasing depth cap: depth_max = 9000 / (freq * cmRatio).
   // _cmRatioSet=false → Osc& overloads auto-derive ratio from modulator freq.
   // _antiAliasDisabled=true → cap frozen at 9999; setFreq/setCMRatio won't touch it.
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<float> _cmRatio{1.0f};
+  #else
   float _cmRatio = 1.0f;
+  #endif
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<bool> _cmRatioSet{false};
+  #else
   bool _cmRatioSet = false;
+  #endif
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<bool> _antiAliasDisabled{false};
+  #else
   bool _antiAliasDisabled = false;
+  #endif
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<float> _cachedDepthMax{9000.0f / 440.0f};
+  #else
   volatile float _cachedDepthMax = 9000.0f / 440.0f;          // for float modIndex (phMod, phMod2, phModMorph, phModWTrans)
+  #endif
   float _singleOwnerRequestedDepth = 0.0f;
   float _singleOwnerDepthLimit = 0.0f;
   float _singleOwnerClampedDepth = 0.0f;
   bool _singleOwnerDepthValid = false;
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<int32_t> _cachedDepthMaxScaled{(int32_t)((9000.0f / 440.0f) * 2048.0f)};
+  #else
   volatile int32_t _cachedDepthMaxScaled = (int32_t)((9000.0f / 440.0f) * 2048.0f); // for phModInt's pre-scaled int32
+  #endif
   float testVal = 1.3;
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<float> cycleLengthPerMS{440.0f * 0.001f};
+  #else
   float cycleLengthPerMS = frequency * 0.001f; // / 1000.0f;
+  #endif
   float midiPitch = 69;
-  bool usePSRAM = false;
+  bool useHeapAllocation = false;
 
   /** Fill the waveTable with silence */
   void empty(int16_t * theTable) {
@@ -2802,9 +2798,9 @@ private:
   void allocateWavetable() {
     if (!allocated) {
       #if IS_ESP32()
-        // Try PSRAM allocation with size checking (silent - no debug output for internal tables)
-        waveTable = psramAllocInt16(FULL_TABLE_SIZE, nullptr);
-        usePSRAM = (waveTable != nullptr);
+        // Prefer internal RAM for a small table; otherwise try PSRAM (silent).
+        waveTable = M16MemoryDetail::allocateDspInt16(FULL_TABLE_SIZE, nullptr);
+        useHeapAllocation = (waveTable != nullptr);
         if (!waveTable) {
           // Fallback to regular RAM
           waveTable = new int16_t[FULL_TABLE_SIZE];
@@ -2958,24 +2954,24 @@ private:
       // PWM warps only the lookup position; all master phases advance uniformly.
       #if IS_ESP32() || IS_RP2040()
         uint32_t inc = __atomic_load_n(&phase_increment_fractional, __ATOMIC_RELAXED);
-        phase_fractional += inc;
+        storeOwnedPhase(phase_fractional + inc);
       #else
-        phase_fractional += phase_increment_fractional;
+        storeOwnedPhase(phase_fractional + phase_increment_fractional);
       #endif
 
       // Noise uses stateless hashed lookup, so it can use the normal cheap
       // phase wrap. Only crackle retains randomized wrap behavior.
       if (!isCrackle) {
-          phase_fractional &= TABLE_SIZE_FP_MASK; // Fast wrap: equivalent to modulo
+          storeOwnedPhase(phase_fractional & TABLE_SIZE_FP_MASK); // Fast wrap: equivalent to modulo
           return;
       }
 
       // Noise / crackle modes (slower path, less common)
       if (phase_fractional >= TABLE_SIZE_FP_CONST) {
           if (audioRand(0x8000) > crackleAmnt) {
-              phase_fractional = 1 << 16;
+              storeOwnedPhase(1 << 16);
           } else {
-              phase_fractional = audioRandomTableIndex() << 16;
+              storeOwnedPhase(audioRandomTableIndex() << 16);
           }
       }
   }
@@ -2990,29 +2986,25 @@ private:
     phase_fractional_s2 &= TABLE_SIZE_FP_MASK; // Fast wrap
   }
 
+  inline int32_t mixSpreadSample(int32_t dry, int32_t wet) const {
+    const uint16_t mix = spreadMixQ10;
+    if (mix == 1024) return wet;
+    return dry + (((wet - dry) * mix) >> 10);
+  }
+
   /** Returns a spread sample. */
 	inline
 	int16_t doSpread(int32_t sampVal) {
     int32_t spreadSamp1 = waveTable[phase_fractional_s1 >> 16]; // 16.16 fixed-point
     int32_t spreadSamp2 = waveTable[phase_fractional_s2 >> 16];
-    sampVal = clip16((sampVal + ((spreadSamp1 * 500)>>10) + ((spreadSamp2 * 500)>>10))>>1);
+    const int32_t wet = clip16((sampVal + ((spreadSamp1 * 500) >> 10) +
+                               ((spreadSamp2 * 500) >> 10)) >> 1);
+    sampVal = mixSpreadSample(sampVal, wet);
     incrementSpreadPhase();
     return sampVal;
 	}
 
-  #if IS_ESP32() || IS_RP2040()
-  /** Returns a spread sample using atomic phase updates for thread-safety. */
-  inline
-  int16_t doSpreadAtomic(int32_t sampVal) {
-    // Atomic fetch-and-add for spread phases
-    uint32_t myPhaseS1 = __atomic_fetch_add(&phase_fractional_s1, phase_increment_fractional_s1, __ATOMIC_RELAXED);
-    uint32_t myPhaseS2 = __atomic_fetch_add(&phase_fractional_s2, phase_increment_fractional_s2, __ATOMIC_RELAXED);
-    int32_t spreadSamp1 = waveTable[(myPhaseS1 >> 16) & (TABLE_SIZE - 1)];
-    int32_t spreadSamp2 = waveTable[(myPhaseS2 >> 16) & (TABLE_SIZE - 1)];
-    sampVal = clip16((sampVal + ((spreadSamp1 * 500)>>10) + ((spreadSamp2 * 500)>>10))>>1);
-    return sampVal;
-  }
-  #endif
+
 };
 
 inline void WaveTable::cosGen() {
