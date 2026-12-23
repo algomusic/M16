@@ -12,15 +12,12 @@ Env ampEnv;
 SVF filter;
 FX effect1;
 int bpm = 120;
-int32_t currEnvValue = 0;
 
 unsigned long msNow = millis();
 unsigned long stepTime = msNow;
-unsigned long envTime = msNow;
 float feedback = 0.9;
 float pitch = 48;
 unsigned long stepDelta = 500;
-unsigned long envDelta = 1;
 int distLevel = 0;
 
 void setup() {
@@ -48,11 +45,6 @@ void loop() {
     distLevel = rand(10) + 1;
     Serial.println(distLevel);
     ampEnv.start();
-  }
-
-  if (msNow - envTime >= envDelta) {
-    envTime += envDelta;
-    currEnvValue = ampEnv.next();
   }
 }
 
