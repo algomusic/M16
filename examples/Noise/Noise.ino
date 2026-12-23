@@ -7,11 +7,10 @@
 Osc whiteOsc, pinkOsc, brownOsc, crackleOsc;
 Env ampEnvW, ampEnvP, ampEnvB, ampEnvC; // envelopes
 
-// handle control rate updates for envelope and notes
-unsigned long msNow, stepTime, envTime = millis();
+// Handle control-rate note scheduling
+unsigned long msNow, stepTime;
 Gain outputGain(1000); // reduce if a mono DAC sums the stereo channels
 byte color = 0;
-unsigned long envDelta = 4;
 unsigned long stepDelta = 2000;
 
 void setup() {
@@ -57,14 +56,6 @@ void loop() {
       Serial.println("Crackle Noise");
     }
     color = (color + 1) % 4;
-  }
-
-  if (msNow - envTime >= envDelta) {
-      envTime += envDelta; 
-    ampEnvW.next();
-    ampEnvP.next();
-    ampEnvB.next();
-    ampEnvC.next();
   }
 }
 
