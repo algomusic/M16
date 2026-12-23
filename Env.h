@@ -13,36 +13,33 @@
  */
 
 /*
- * Timing model (2026): the envelope is a function of the global audio-frame
+ * Timing model (added 2026): the envelope is a function of the global audio-frame
  * clock (audioFrameCount() in M16.h), NOT of micros() wall-clock time and NOT
  * of how often next() is called.
  *
- * Why: the audio task fills the DMA ring in bursts much faster than real time,
- * so within one DMA buffer micros() is essentially frozen — a micros()-based
- * envelope sampled per audio sample produces one value per DMA buffer (~11.6 ms
- * at 44.1 kHz), an audible "zipper" staircase. Conversely a per-next()-call
- * counter only keeps correct time if next() is called once per audio frame,
- * which breaks the established M16 pattern of advancing the envelope at control
- * rate in loop() and reading it per sample via getValue(). The audio-frame clock
- * advances once per output frame on every platform, so it is smooth at audio
- * rate AND correctly timed no matter how the envelope is driven.
+ * Why: A per-next()-callcounter only keeps correct time if next() is called 
+ * once per audio frame, which can be computationally expensive. The audio-frame c
+ * lock advances once per output frame on every platform, so it is smooth at audio rate 
+ * AND correctly timed no matter how the envelope is driven.
  *
  * Both next() and getValue() evaluate the envelope at the current frame clock —
  * they are equivalent. The whole pre-release contour (attack/hold/decay/sustain
  * and the deterministic AD/AR releases when sustain == 0) is a pure function of
- * frames-since-start, so it is safe to evaluate concurrently from both audio
- * cores (single-voice sketches call getValue() on both cores). The only
- * asynchronous input is startRelease() (note-off for sustaining envelopes); it
- * publishes a release snapshot guarded by an atomic flag so the evaluator never
- * needs per-call mutable state.
+ * frames-since-start. The audio renderer owns progression and interpolation,
+ * and the control task publishes note commands and parameter changes.
  *
  * Durations are stored in milliseconds and converted to samples (using the live
  * SAMPLE_RATE) in start()/startRelease(), so setSampleRate() in setup() is
  * respected.
+ * Optional setUpdateInterval() adds a frame-clock-driven interpolation cache.
+ * Both full-rate and interpolated evaluation use the same single renderer.
  */
 
 #ifndef ENV_H_
 #define ENV_H_
+
+#include <math.h>
+#include <stdint.h>
 
 #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
 #include <atomic>
@@ -53,6 +50,46 @@ class Env {
   public:
     /** Constructor. */
     Env() {}
+
+    /** Evaluate the curve every milliseconds and interpolate between levels.
+     * Zero (default) keeps full audio-rate evaluation. Call next()/getValue()
+     * once per audio frame for smooth output; repeated reads in a frame agree.
+     * Fractional ms are supported (e.g. 0.25 ms = 12 samples at 48 kHz).
+     * Positive intervals round to the nearest sample, with a one-sample minimum.
+     * Sparse reads catch up using the audio clock, without replaying missed ticks.
+     * Offset is in milliseconds, wraps within the interval, and staggers work
+     * on the shared audio-frame grid. Negative/nonfinite arguments are ignored.
+     * Configure after setSampleRate(); start() also refreshes sample conversion.
+     * Interpolation adds up to about one interval of contour lag. Choose an
+     * interval shorter than the envelope's fastest segment. Modulation through
+     * the scaled-value methods is also sampled at this interval.
+     *
+     * Voice staggering example (put in setup(), before audio starts):
+     *   for (int i = 0; i < voiceCount; ++i)
+     *       voices[i].env.setUpdateInterval(1.0f, i * (1.0f / voiceCount));
+     * Five voices would then use offsets 0, 0.2, 0.4, 0.6 and 0.8 ms.
+     * In audioUpdate() each voice still calls env.next() every sample.
+     *
+     * Call next()/getValue() from one renderer. start()/startRelease() and
+     * parameter setters may be called by the control task.
+     * Gain application remains separate from envelope evaluation.
+     */
+    void setUpdateInterval(float milliseconds, float offsetMilliseconds = 0.0f) {
+      if (!isfinite(milliseconds) || !isfinite(offsetMilliseconds) ||
+          milliseconds < 0.0f || offsetMilliseconds < 0.0f) return;
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      intervalSequence.fetch_add(1, std::memory_order_acq_rel);
+      requestedIntervalMs.store(milliseconds, std::memory_order_relaxed);
+      requestedOffsetMs.store(offsetMilliseconds, std::memory_order_relaxed);
+      intervalSequence.fetch_add(1, std::memory_order_release);
+      #else
+      updateIntervalMs = milliseconds;
+      updateOffsetMs = offsetMilliseconds;
+      updateSampleRate = -1;
+      configureUpdateFrames();
+      updateInitialized = false;
+      #endif
+    }
 
     /** Set envAttack time in ms. */
     void setAttack(float val) {
@@ -131,15 +168,24 @@ class Env {
     /** Begin the current envelope */
     inline
     void start() {
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      PreparedNote note = prepareNote();
+      beginEvent();
+      publishPreparedNote(note);
+      attackScaleQ12Value.store(4096, std::memory_order_relaxed);
+      requestedState.store(1, std::memory_order_relaxed);
+      eventType.store(EventStart, std::memory_order_relaxed);
+      endEvent();
+      #else
+      if (updateIntervalMs > 0.0f) {
+        configureUpdateFrames();
+        updateInitialized = false;
+      }
       // Snapshot the current level. Normal retriggers attack from here. A hard
       // reset starts from zero; an optional reset transition first glides this
       // level to zero and then begins the zero-based attack.
       uint16_t currentLevel;
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      currentLevel = envVal.load(std::memory_order_relaxed);
-      #else
       currentLevel = envVal;
-      #endif
       resetStartLevel = currentLevel;
       attackStartLevel = resetOnStart ? 0 : currentLevel;
 
@@ -153,11 +199,7 @@ class Env {
       invResetTransitionSamples = (resetTransitionSamples > 0.0f)
           ? (1.0f / resetTransitionSamples) : 0.0f;
       if (resetOnStart && resetTransitionSamples <= 0.0f) {
-        #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-        envVal.store(0, std::memory_order_relaxed);
-        #else
         envVal = 0;
-        #endif
       }
       attackSamples = envAttack * samplesPerMs;
       invAttackSamples = (attackSamples > 0.0f) ? (1.0f / attackSamples) : 0.0f;
@@ -172,11 +214,6 @@ class Env {
       // Publish a pending start after all note parameters are ready. The first
       // evaluator anchors startFrame to its own audio frame, guaranteeing that
       // the first evaluated attack sample begins at the exact starting level.
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      releaseTriggered.store(false, std::memory_order_relaxed);
-      envState.store(1, std::memory_order_relaxed); // attack
-      startPendingState.store(1, std::memory_order_release);
-      #else
       releaseTriggered = false;
       envState = 1; // attack
       startPending = true;
@@ -187,23 +224,30 @@ class Env {
     // already prepared by start()/retriggerRelease(); this avoids random
     // jitter and millisecond-to-sample conversions in the audio callback.
     inline void triggerFromAudio(uint16_t attackScaleQ12 = 4096) {
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      consumeEvents();
+      if (updateIntervalFrames > 0) updateInitialized = false;
+      if (attackScaleQ12 == 0) attackScaleQ12 = 1;
+      const uint16_t currentLevel = envVal.load(std::memory_order_relaxed);
+      attackScaleQ12Value.store(attackScaleQ12, std::memory_order_relaxed);
+      resetStartLevel = currentLevel;
+      attackStartLevel = resetOnStart.load(std::memory_order_relaxed) ? 0 : currentLevel;
+      releaseTriggered = false;
+      renderState = 1;
+      startPending = true;
+      envState.store(1, std::memory_order_relaxed);
+      #else
+      if (updateIntervalFrames > 0) updateInitialized = false;
       if (attackScaleQ12 == 0) attackScaleQ12 = 1;
       uint16_t currentLevel;
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      currentLevel = envVal.load(std::memory_order_relaxed);
-      attackScaleQ12Value.store(attackScaleQ12, std::memory_order_relaxed);
-      releaseTriggered.store(false, std::memory_order_relaxed);
-      envState.store(1, std::memory_order_relaxed);
-      startPendingState.store(1, std::memory_order_release);
-      #else
       currentLevel = envVal;
       attackScaleQ12Value = attackScaleQ12;
       releaseTriggered = false;
       envState = 1;
       startPending = true;
-      #endif
       resetStartLevel = currentLevel;
       attackStartLevel = resetOnStart ? 0 : currentLevel;
+      #endif
     }
 
     inline void setAttackScaleQ12(uint16_t scale) {
@@ -246,7 +290,11 @@ class Env {
     /** Return the audio frame at which the current note started. */
     inline
     unsigned long getStartTime() {
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      return __atomic_load_n(&startFrame, __ATOMIC_RELAXED);
+      #else
       return startFrame;
+      #endif
     }
 
     /** Move to the releaseState phase
@@ -255,18 +303,17 @@ class Env {
     inline
     void startRelease() {
       #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      int currState = envState.load(std::memory_order_relaxed);
-      if (currState > 0 && currState < 5 && !releaseTriggered.load(std::memory_order_relaxed)) {
-        releaseStartLevel = envVal.load(std::memory_order_relaxed);
-        releaseStartFrame = audioFrameCount();
-        // Publish snapshot before the flag so the evaluator sees both atomically.
-        releaseTriggered.store(true, std::memory_order_release);
-        envState.store(5, std::memory_order_release);
+      const int state = getEnvState();
+      if (state > 0 && state < 5) {
+        beginEvent();
+        publishRelease();
+        endEvent();
       }
       #else
       if (envState > 0 && envState < 5 && !releaseTriggered) {
         releaseStartLevel = envVal;
         releaseStartFrame = audioFrameCount();
+        freezeUpdateRamp(releaseStartLevel, releaseStartFrame);
         releaseTriggered = true;
         envState = 5;
       }
@@ -280,6 +327,13 @@ class Env {
      */
     inline
     void retriggerRelease() {
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      PreparedNote note = prepareNote(true);
+      beginEvent();
+      publishPreparedNote(note);
+      publishRelease();
+      endEvent();
+      #else
       // Recompute per-note durations from current parameter values.
       const float samplesPerMs = SAMPLE_RATE * 0.001f;
       attackSamples  = envAttack  * samplesPerMs;
@@ -294,14 +348,9 @@ class Env {
       sustainLevel = envSustain * MAX_ENV_LEVEL;
 
       // Snapshot current level and start release from here.
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      releaseStartLevel = envVal.load(std::memory_order_relaxed);
-      releaseStartFrame = audioFrameCount();
-      releaseTriggered.store(true, std::memory_order_release);
-      envState.store(5, std::memory_order_release);
-      #else
       releaseStartLevel = envVal;
       releaseStartFrame = audioFrameCount();
+      freezeUpdateRamp(releaseStartLevel, releaseStartFrame);
       releaseTriggered = true;
       envState = 5;
       #endif
@@ -313,8 +362,12 @@ class Env {
     inline
     void setEnvState(int newState) {
       #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      envState.store(newState, std::memory_order_relaxed);
+      beginEvent();
+      requestedState.store(newState, std::memory_order_relaxed);
+      eventType.store(EventState, std::memory_order_relaxed);
+      endEvent();
       #else
+      if (updateIntervalFrames > 0) updateInitialized = false;
       envState = newState;
       #endif
     }
@@ -323,6 +376,9 @@ class Env {
     inline
     int getEnvState() {
       #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      const uint32_t sequence = eventSequence.load(std::memory_order_acquire);
+      if (sequence != consumedEvent.load(std::memory_order_acquire))
+        return requestedState.load(std::memory_order_relaxed);
       return envState.load(std::memory_order_relaxed);
       #else
       return envState;
@@ -333,16 +389,20 @@ class Env {
 
     /** Compute and return the next envelope value.
      * Equivalent to getValue(): both evaluate the envelope at the current audio
-     * frame. Safe to call at control rate (loop) or per sample (audioUpdate).
+     * frame, with optional setUpdateInterval() interpolation. Enabled
+     * interpolation is owned by the audio renderer.
      */
     inline
+    #if defined(IRAM_ATTR)
+    __attribute__((always_inline))
+    #endif
     uint16_t next() {
       return evaluate();
     }
 
-    /** Set the current envelope value - from 0 to MAX_16.
-     * Note: the value is recomputed from the frame clock on the next
-     * next()/getValue() call, so this is only a transient override.
+    /** Set the cached envelope value, from 0 to the configured maximum.
+     * This is a transient override: next()/getValue() return the timed curve
+     * or the optional interpolation cache rather than holding this value.
      */
     void setValue(uint16_t val) {
       #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
@@ -352,10 +412,14 @@ class Env {
       #endif
     }
 
-    /** Return the current envelope value - from 0 to MAX_16.
-     * Evaluates the envelope at the current audio frame (smooth at audio rate).
+    /** Return the current envelope value, from 0 to the configured maximum.
+     * Default full scale is MAX_16 * 2 - 1. Equivalent to next(), including
+     * optional setUpdateInterval() interpolation and its single-owner contract.
      */
     inline
+    #if defined(IRAM_ATTR)
+    __attribute__((always_inline))
+    #endif
     uint16_t getValue() {
       return evaluate();
     }
@@ -393,6 +457,15 @@ class Env {
       return evaluate(sustainScale, decayRate, releaseRate);
     }
 
+    /** Advance the release at a variable rate while keeping its level falling.
+     * Use on every envelope read. A rate of 1 gives the base release speed.
+     * With setUpdateInterval(), the rate is sampled at each curve update.
+     */
+    inline
+    uint16_t nextWithReleaseRate(float rate) {
+      return evaluate(1.0f, 1.0f, rate, true);
+    }
+
     /** Set the maximum envelope value
     * @param level from 0.0 - 1.0
     * Can work as a gain control
@@ -400,8 +473,12 @@ class Env {
     inline
     void setMaxLevel(float level) {
       MAX_ENV_LEVEL = (MAX_16 * 2 - 1) * fmaxf(0.0f,level);
-      JIT_MAX_ENV_LEVEL = MAX_ENV_LEVEL;
       sustainLevel = envSustain * MAX_ENV_LEVEL;
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      maxLevelRevision.fetch_add(1, std::memory_order_release);
+      #else
+      JIT_MAX_ENV_LEVEL = MAX_ENV_LEVEL;
+      #endif
     }
 
     /** Return the current maximum envelope value
@@ -413,42 +490,161 @@ class Env {
     }
 
   private:
+    float updateIntervalMs = 0.0f, updateOffsetMs = 0.0f;
+    int updateSampleRate = -1;
+    uint32_t updateIntervalFrames = 0, updateOffsetFrames = 0;
+    uint32_t updateLastFrame = 0, updateNextFrame = 0, updateRemaining = 0;
+    int32_t updateCurrentQ8 = 0, updateTargetQ8 = 0, updateStepQ8 = 0;
+    bool updateInitialized = false;
+
+    void configureUpdateFrames() {
+      if (updateSampleRate == SAMPLE_RATE) return;
+      updateSampleRate = SAMPLE_RATE;
+      updateIntervalFrames = updateOffsetFrames = 0;
+      if (updateIntervalMs <= 0.0f || SAMPLE_RATE <= 0) return;
+      const float samples = updateIntervalMs * (SAMPLE_RATE * 0.001f);
+      // Bound intervals below half the uint32 frame-clock period for wrap-safe timing.
+      updateIntervalFrames = samples >= 1073741824.0f ? 1073741824U
+          : samples < 1.0f ? 1U : (uint32_t)(samples + 0.5f);
+      const float offset = fmodf(updateOffsetMs, updateIntervalMs) * (SAMPLE_RATE * 0.001f);
+      if (isfinite(offset) && offset < 1073741824.0f)
+        updateOffsetFrames = (uint32_t)(offset + 0.5f) % updateIntervalFrames;
+    }
+
+    void scheduleUpdate(uint32_t frame) {
+      const uint32_t phase = frame % updateIntervalFrames;
+      uint32_t gap = updateOffsetFrames >= phase ? updateOffsetFrames - phase
+          : updateIntervalFrames - (phase - updateOffsetFrames);
+      if (gap == 0) gap = updateIntervalFrames;
+      updateNextFrame = frame + gap;
+    }
+
+    void freezeUpdateRamp(uint16_t level, uint32_t frame) {
+      if (updateIntervalFrames == 0 || !updateInitialized) return;
+      // Note-off interrupts any upward ramp immediately, using the audible level.
+      updateCurrentQ8 = updateTargetQ8 = (int32_t)level << 8;
+      updateStepQ8 = 0;
+      updateRemaining = 0;
+      updateLastFrame = frame;
+      // A sketch may cache full sustain without reading this Env for seconds.
+      // Resume on the next staggered tick, never replay those missed deadlines.
+      if ((int32_t)(frame - updateNextFrame) >= 0) scheduleUpdate(frame);
+    }
+
+    inline float releaseProgress(uint32_t anchor, uint32_t elapsed, float rate) {
+      if (releaseRateAnchor != anchor || elapsed < releaseRateLastElapsed) {
+        releaseRateAnchor = anchor;
+        releaseRateLastElapsed = 0;
+        releaseRateElapsed = 0.0f;
+      }
+      releaseRateElapsed += (elapsed - releaseRateLastElapsed) * fmaxf(0.0f, rate);
+      releaseRateLastElapsed = elapsed;
+      return releaseRateElapsed * invReleaseSamples;
+    }
+
+    #if defined(IRAM_ATTR)
+    __attribute__((always_inline))
+    #endif
+    inline uint16_t evaluate(float sustainScale = 1.0f, float decayRate = 1.0f,
+                            float releaseRate = 1.0f, bool trackReleaseRate = false) {
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      if (eventSequence.load(std::memory_order_relaxed) != renderEventSequence)
+        consumeEvents();
+      if (intervalSequence.load(std::memory_order_relaxed) != renderIntervalSequence)
+        consumeInterval();
+      // A finished envelope with no remaining interpolated tail need not
+      // read the audio clock or evaluate its curve on every sample.
+      if (renderState == 0 && (updateIntervalFrames == 0 ||
+          (updateCurrentQ8 == 0 && updateTargetQ8 == 0))) {
+        envVal.store(0, std::memory_order_relaxed);
+        return 0;
+      }
+      #endif
+      const uint32_t frame = audioFrameCount();
+      if (updateIntervalFrames == 0)
+        return evaluateAt(frame, sustainScale, decayRate, releaseRate, trackReleaseRate);
+
+      const uint32_t elapsed = frame - updateLastFrame;
+      if (!updateInitialized || elapsed >= updateIntervalFrames) {
+        // Anchor starts immediately; sparse callers receive the current curve,
+        // rather than an old held target. No unbounded catch-up loop is needed.
+        const uint16_t level = evaluateAt(frame, sustainScale, decayRate, releaseRate, trackReleaseRate);
+        updateCurrentQ8 = updateTargetQ8 = (int32_t)level << 8;
+        updateStepQ8 = 0;
+        updateRemaining = 0;
+        updateLastFrame = frame;
+        updateInitialized = true;
+        scheduleUpdate(frame);
+        return level;
+      }
+      if (elapsed > 0) {
+        if (elapsed >= updateRemaining) {
+          updateCurrentQ8 = updateTargetQ8;
+          updateRemaining = 0;
+        } else {
+          updateCurrentQ8 += updateStepQ8 * (int32_t)elapsed;
+          updateRemaining -= elapsed;
+        }
+        updateLastFrame = frame;
+      }
+      if ((int32_t)(frame - updateNextFrame) >= 0) {
+        const uint16_t target = evaluateAt(frame, sustainScale, decayRate, releaseRate, trackReleaseRate);
+        updateTargetQ8 = (int32_t)target << 8;
+        updateRemaining = updateIntervalFrames;
+        updateStepQ8 = (updateTargetQ8 - updateCurrentQ8) / (int32_t)updateRemaining;
+        updateNextFrame += updateIntervalFrames;
+      }
+      const uint16_t level = (uint16_t)(updateCurrentQ8 >> 8);
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      envVal.store(level, std::memory_order_relaxed);
+      #else
+      envVal = level;
+      #endif
+      return level;
+    }
+
     /** Evaluate the envelope at the current audio frame, cache state/value, and
-     * return the value. Pure w.r.t. the frame clock for all pre-release phases,
-     * so concurrent calls from both audio cores are safe; the only shared mutable
-     * input is the release snapshot, published atomically by startRelease().
+     * return the value. Note commands are consumed before evaluation.
      */
     inline
-    uint16_t evaluate(float sustainScale = 1.0f, float decayRate = 1.0f,
-                      float releaseRate = 1.0f) {
-      uint32_t frameNow = audioFrameCount();
+    #if defined(IRAM_ATTR)
+    __attribute__((noinline))
+    #endif
+    uint16_t evaluateAt(uint32_t frameNow, float sustainScale = 1.0f,
+                       float decayRate = 1.0f, float releaseRate = 1.0f, bool trackReleaseRate = false) {
       uint32_t envelopeStartFrame;
 
       // Begin the note on the first frame that actually evaluates it, rather
       // than allowing loop/audio scheduling latency to skip the attack onset.
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      envelopeStartFrame = anchorPendingStart(frameNow);
-      #else
       if (startPending) {
+        #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+        __atomic_store_n(&startFrame, frameNow, __ATOMIC_RELAXED);
+        #else
         startFrame = frameNow;
+        #endif
         startPending = false;
       }
       envelopeStartFrame = startFrame;
-      #endif
 
       #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      int currState = envState.load(std::memory_order_acquire);
-      bool released = releaseTriggered.load(std::memory_order_acquire);
+      int currState = renderState;
+      bool released = releaseTriggered;
+      const uint32_t peakRevision = maxLevelRevision.load(std::memory_order_acquire);
+      if (peakRevision != renderMaxLevelRevision) {
+        JIT_MAX_ENV_LEVEL = MAX_ENV_LEVEL.load(std::memory_order_relaxed);
+        renderMaxLevelRevision = peakRevision;
+      }
       #else
       int currState = envState;
       bool released = releaseTriggered;
       #endif
 
       const uint16_t peak = JIT_MAX_ENV_LEVEL;
+      const uint16_t currentSustain = sustainLevel;
       const uint16_t evaluatedSustainLevel = sustainScale == 1.0f
-          ? sustainLevel
+          ? currentSustain
           : static_cast<uint16_t>(fminf(JIT_MAX_ENV_LEVEL,
-                                        sustainLevel * fmaxf(0.0f, sustainScale)));
+                                        currentSustain * fmaxf(0.0f, sustainScale)));
       const float evaluatedInvDecaySamples = invDecaySamples * decayRate;
       const float evaluatedInvReleaseSamples = invReleaseSamples * releaseRate;
       uint16_t attackScaleQ12;
@@ -457,8 +653,10 @@ class Env {
       #else
       attackScaleQ12 = attackScaleQ12Value;
       #endif
-      const float evaluatedAttackSamples = attackSamples * (attackScaleQ12 * (1.0f / 4096.0f));
-      const float evaluatedInvAttackSamples = invAttackSamples * (4096.0f / attackScaleQ12);
+      const float evaluatedAttackSamples = attackScaleQ12 == 4096
+          ? attackSamples : attackSamples * (attackScaleQ12 * (1.0f / 4096.0f));
+      const float evaluatedInvAttackSamples = attackScaleQ12 == 4096
+          ? invAttackSamples : invAttackSamples * (4096.0f / attackScaleQ12);
       uint16_t currVal;
 
       if (currState == 0) {
@@ -468,7 +666,10 @@ class Env {
       else if (released) {
         // Asynchronous note-off release (sustaining envelopes).
         uint32_t relElapsed = frameNow - releaseStartFrame;
-        float rPercent = 1.0f - relElapsed * evaluatedInvReleaseSamples;
+        float progress = trackReleaseRate
+            ? releaseProgress(releaseStartFrame, relElapsed, releaseRate)
+            : relElapsed * evaluatedInvReleaseSamples;
+        float rPercent = 1.0f - progress;
         if (rPercent > 0.0f && releaseStartLevel > 10) {
           rPercent = rPercent * rPercent * rPercent; // fast exp
           currVal = (uint16_t)(releaseStartLevel * rPercent);
@@ -537,7 +738,9 @@ class Env {
           }
           else {
             // AR (sustain 0, no decay): deterministic release peak -> 0.
-            float t = decayElapsed * evaluatedInvReleaseSamples;
+            float t = trackReleaseRate
+                ? releaseProgress(frameNow - decayElapsed, decayElapsed, releaseRate)
+                : decayElapsed * evaluatedInvReleaseSamples;
             if (t < 1.0f) {
               float rp = 1.0f - t;
               rp = rp * rp * rp; // fast exp
@@ -554,6 +757,7 @@ class Env {
       }
 
       #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      renderState = currState;
       envState.store(currState, std::memory_order_relaxed);
       envVal.store(currVal, std::memory_order_relaxed);
       #else
@@ -564,20 +768,25 @@ class Env {
     }
 
     // Envelope level values (0 to MAX_16 * 2 - 1 = 65534)
-    uint16_t MAX_ENV_LEVEL = MAX_16 * 2 - 1;
-    uint16_t JIT_MAX_ENV_LEVEL = MAX_ENV_LEVEL;
-    uint16_t sustainLevel = 0;
+    uint16_t JIT_MAX_ENV_LEVEL = MAX_16 * 2 - 1;
     #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-    std::atomic<uint16_t> envVal{0};
+    std::atomic<uint16_t> MAX_ENV_LEVEL{MAX_16 * 2 - 1}, sustainLevel{0}, envVal{0};
+    std::atomic<uint32_t> maxLevelRevision{0};
+    uint32_t renderMaxLevelRevision = 0;
     #else
-    uint16_t envVal = 0;
+    uint16_t MAX_ENV_LEVEL = MAX_16 * 2 - 1;
+    uint16_t sustainLevel = 0, envVal = 0;
     #endif
     uint16_t attackStartLevel = 0;
     uint16_t resetStartLevel = 0;
     uint16_t releaseStartLevel = 0;
     // Durations in milliseconds (converted to samples in start()).
     float envAttack = 0.0f, envHold = 0.0f, envDecay = 0.0f;
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    std::atomic<float> attackCurve{0.5f};
+    #else
     float attackCurve = 0.5f;
+    #endif
     float envRelease = 600.0f; // ms
     // Per-note durations in samples (computed in start()).
     float attackSamples = 0.0f, holdSamples = 0.0f, decaySamples = 0.0f, releaseSamples = 0.0f;
@@ -587,57 +796,188 @@ class Env {
     #else
     uint16_t attackScaleQ12Value = 4096;
     #endif
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    std::atomic<float> resetTransitionMs{0.0f};
+    #else
     float resetTransitionMs = 0.0f;
+    #endif
     float resetTransitionSamples = 0.0f, invResetTransitionSamples = 0.0f;
     // Audio-frame anchors (see audioFrameCount() in M16.h).
     uint32_t startFrame = 0;
     uint32_t releaseStartFrame = 0;
-    float envSustain = 0.0f;
-    int decayRepeats = 0;
-
+    uint32_t releaseRateAnchor = 0;
+    uint32_t releaseRateLastElapsed = 0;
+    float releaseRateElapsed = 0.0f;
     #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-    std::atomic<int> envState{0}; // complete = 0, attack = 1, hold = 2, decay = 3, sustain = 4, release = 5
-    std::atomic<bool> releaseTriggered{false}; // asynchronous note-off latch (sustaining envelopes)
-    // 0 = idle/anchored, 1 = pending, 2 = one evaluator is anchoring.
-    std::atomic<uint8_t> startPendingState{0};
+    std::atomic<float> envSustain{0.0f};
     #else
-    int envState = 0;
+    float envSustain = 0.0f;
+    #endif
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    std::atomic<int> decayRepeats{0};
+    #else
+    int decayRepeats = 0;
+    #endif
+
     bool releaseTriggered = false;
     bool startPending = false;
-    #endif
-    bool resetOnStart = false; // If true, start a zero-based attack (optionally transitioned)
-
     #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-    inline uint32_t anchorPendingStart(uint32_t frameNow) {
-      for (;;) {
-        uint8_t state = startPendingState.load(std::memory_order_acquire);
-        if (state == 0) return startFrame;
-        // Another evaluator may have claimed the start on a lower-priority
-        // task on this core. Do not spin here: that task cannot resume until
-        // this higher-priority audio task yields. Render this evaluation from
-        // the current frame; the owner will publish the shared anchor shortly.
-        if (state == 2) return frameNow;
+    std::atomic<int> envState{0};
+    int renderState = 0;
+    std::atomic<bool> resetOnStart{false};
 
-        uint8_t expected = 1;
-        if (!startPendingState.compare_exchange_weak(
-                expected, 2, std::memory_order_acquire,
-                std::memory_order_relaxed)) {
-          continue;
-        }
+    // One event publisher (normally loop()) and one renderer. The sequence
+    // protects the atomic payload; an interrupted publisher never stalls audio.
+    enum EventType { EventStart, EventRelease, EventState };
+    struct PreparedNote {
+      float attack, hold, decay, release, resetTransition;
+      uint16_t peak, startLevel, resetLevel;
+      uint32_t peakRevision;
+    };
+    std::atomic<uint32_t> eventSequence{0}, consumedEvent{0}, preparedNoteId{0};
+    std::atomic<int> eventType{EventState}, requestedState{0};
+    std::atomic<float> preparedAttack{0}, preparedHold{0}, preparedDecay{0},
+        preparedRelease{0}, preparedResetTransition{0};
+    std::atomic<uint16_t> preparedPeak{0}, preparedStartLevel{0}, preparedResetLevel{0};
+    std::atomic<uint32_t> preparedPeakRevision{0}, requestedReleaseFrame{0};
+    std::atomic<uint16_t> requestedReleaseLevel{0};
+    uint32_t renderNoteId = 0;
+    std::atomic<uint32_t> intervalSequence{0};
+    uint32_t renderIntervalSequence = 0;
+    std::atomic<float> requestedIntervalMs{0}, requestedOffsetMs{0};
 
-        startFrame = frameNow;
-
-        // A new start() may publish state 1 while this evaluator is anchoring.
-        // In that case the CAS deliberately fails and the loop anchors the new
-        // request as well instead of losing it.
-        expected = 2;
-        if (startPendingState.compare_exchange_strong(
-            expected, 0, std::memory_order_release,
-            std::memory_order_relaxed)) {
-          return frameNow;
-        }
-      }
+    PreparedNote prepareNote(bool releasing = false) {
+      const float samplesPerMs = SAMPLE_RATE * 0.001f;
+      const uint16_t level = envVal.load(std::memory_order_relaxed);
+      const uint16_t maximum = MAX_ENV_LEVEL.load(std::memory_order_relaxed);
+      const bool reset = resetOnStart.load(std::memory_order_relaxed);
+      PreparedNote note;
+      note.attack = envAttack * samplesPerMs;
+      note.hold = envHold * samplesPerMs;
+      note.decay = envDecay * samplesPerMs;
+      if (!releasing) note.peak = maximum - audioRand(maximum * 0.05);
+      note.release = (envRelease + audioRand((int)(envRelease * 0.05f))) * samplesPerMs;
+      note.resetTransition = reset && level ? resetTransitionMs.load(std::memory_order_relaxed) * samplesPerMs : 0.0f;
+      if (releasing) note.peak = maximum - audioRand(maximum * 0.05);
+      note.startLevel = reset ? 0 : level;
+      note.resetLevel = level;
+      note.peakRevision = maxLevelRevision.load(std::memory_order_acquire);
+      return note;
     }
+
+    void beginEvent() { eventSequence.fetch_add(1, std::memory_order_acq_rel); }
+    void endEvent() { eventSequence.fetch_add(1, std::memory_order_release); }
+
+    void publishPreparedNote(const PreparedNote& note) {
+      preparedAttack.store(note.attack, std::memory_order_relaxed);
+      preparedHold.store(note.hold, std::memory_order_relaxed);
+      preparedDecay.store(note.decay, std::memory_order_relaxed);
+      preparedRelease.store(note.release, std::memory_order_relaxed);
+      preparedResetTransition.store(note.resetTransition, std::memory_order_relaxed);
+      preparedPeak.store(note.peak, std::memory_order_relaxed);
+      preparedStartLevel.store(note.startLevel, std::memory_order_relaxed);
+      preparedResetLevel.store(note.resetLevel, std::memory_order_relaxed);
+      preparedPeakRevision.store(note.peakRevision, std::memory_order_relaxed);
+      preparedNoteId.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void publishRelease() {
+      requestedReleaseFrame.store(audioFrameCount(), std::memory_order_relaxed);
+      uint16_t level = envVal.load(std::memory_order_relaxed);
+      if (eventType.load(std::memory_order_relaxed) == EventStart &&
+          eventSequence.load(std::memory_order_relaxed) - 1 != consumedEvent.load(std::memory_order_acquire) &&
+          resetOnStart.load(std::memory_order_relaxed) &&
+          preparedResetTransition.load(std::memory_order_relaxed) <= 0.0f) {
+        level = 0;
+      }
+      requestedReleaseLevel.store(level, std::memory_order_relaxed);
+      requestedState.store(5, std::memory_order_relaxed);
+      eventType.store(EventRelease, std::memory_order_relaxed);
+    }
+
+    #if defined(IRAM_ATTR)
+    __attribute__((noinline))
+    #endif
+    void consumeEvents() {
+      const uint32_t sequence = eventSequence.load(std::memory_order_acquire);
+      if ((sequence & 1U) || sequence == renderEventSequence) return;
+      const uint32_t noteId = preparedNoteId.load(std::memory_order_relaxed);
+      const int type = eventType.load(std::memory_order_relaxed);
+      const int state = requestedState.load(std::memory_order_relaxed);
+      const uint32_t releaseFrame = requestedReleaseFrame.load(std::memory_order_relaxed);
+      const uint16_t releaseLevel = requestedReleaseLevel.load(std::memory_order_relaxed);
+      PreparedNote note;
+      if (noteId != renderNoteId) {
+        note.attack = preparedAttack.load(std::memory_order_relaxed);
+        note.hold = preparedHold.load(std::memory_order_relaxed);
+        note.decay = preparedDecay.load(std::memory_order_relaxed);
+        note.release = preparedRelease.load(std::memory_order_relaxed);
+        note.resetTransition = preparedResetTransition.load(std::memory_order_relaxed);
+        note.peak = preparedPeak.load(std::memory_order_relaxed);
+        note.startLevel = preparedStartLevel.load(std::memory_order_relaxed);
+        note.resetLevel = preparedResetLevel.load(std::memory_order_relaxed);
+        note.peakRevision = preparedPeakRevision.load(std::memory_order_relaxed);
+      }
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (sequence != eventSequence.load(std::memory_order_acquire)) return;
+      if (noteId != renderNoteId) {
+        attackSamples = note.attack;
+        holdSamples = note.hold;
+        decaySamples = note.decay;
+        releaseSamples = note.release;
+        invAttackSamples = attackSamples > 0 ? 1.0f / attackSamples : 0.0f;
+        invDecaySamples = decaySamples > 0 ? 1.0f / decaySamples : 0.0f;
+        invReleaseSamples = releaseSamples > 0 ? 1.0f / releaseSamples : 0.0001f;
+        resetTransitionSamples = note.resetTransition;
+        invResetTransitionSamples = resetTransitionSamples > 0 ? 1.0f / resetTransitionSamples : 0.0f;
+        attackStartLevel = note.startLevel;
+        resetStartLevel = note.resetLevel;
+        JIT_MAX_ENV_LEVEL = note.peak;
+        renderMaxLevelRevision = note.peakRevision;
+        configureUpdateFrames();
+        renderNoteId = noteId;
+      }
+      if (type == EventStart) {
+        releaseTriggered = false;
+        startPending = true;
+        updateInitialized = false;
+      } else if (type == EventRelease) {
+        releaseStartLevel = releaseLevel;
+        releaseStartFrame = releaseFrame;
+        releaseTriggered = true;
+        startPending = false;
+        freezeUpdateRamp(releaseLevel, releaseFrame);
+      } else {
+        updateInitialized = false;
+        if (state == 0) { startPending = false; releaseTriggered = false; }
+      }
+      renderState = state;
+      envState.store(state, std::memory_order_relaxed);
+      renderEventSequence = sequence;
+      consumedEvent.store(sequence, std::memory_order_release);
+    }
+    uint32_t renderEventSequence = 0;
+
+    #if defined(IRAM_ATTR)
+    __attribute__((noinline))
+    #endif
+    void consumeInterval() {
+      const uint32_t sequence = intervalSequence.load(std::memory_order_acquire);
+      if ((sequence & 1U) || sequence == renderIntervalSequence) return;
+      const float interval = requestedIntervalMs.load(std::memory_order_relaxed);
+      const float offset = requestedOffsetMs.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (sequence != intervalSequence.load(std::memory_order_acquire)) return;
+      updateIntervalMs = interval;
+      updateOffsetMs = offset;
+      updateSampleRate = -1;
+      configureUpdateFrames();
+      updateInitialized = false;
+      renderIntervalSequence = sequence;
+    }
+    #else
+    int envState = 0;
+    bool resetOnStart = false;
     #endif
 
 };
