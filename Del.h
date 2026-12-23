@@ -15,12 +15,13 @@
 #ifndef DEL_H_
 #define DEL_H_
 
+#if IS_ESP32()
+  #include <esp_heap_caps.h>
+#endif
+
 class Del {
 
 private:
-  #if IS_ESP32() || IS_RP2040()
-  std::atomic<bool> _delLock{false};
-  #endif
   int16_t * delayBuffer = nullptr;
   unsigned int writePos = 0;
   float delayTime_ms = 0.0f;
@@ -53,7 +54,9 @@ private:
   int16_t delayMix = 1024;
   uint32_t delayMixGains = 1024UL << 16;
   #endif
-  bool usePSRAM = false;
+  bool useHeapAllocation = false;
+  int8_t internalMemoryPreference = 0; // 0=automatic, 1=internal, -1=PSRAM
+  bool preferredInternalAllocation = false;
 
   /** Compress feedback-loop sums above a soft knee without changing normal
    * 16-bit signals. The bounded inputs keep every intermediate in int32_t.
@@ -73,13 +76,14 @@ private:
   void releaseBuffer() {
     if (!delayBuffer) return;
     #if IS_ESP32()
-      if (usePSRAM) free(delayBuffer);
+      if (useHeapAllocation) free(delayBuffer);
       else delete[] delayBuffer;
     #else
       delete[] delayBuffer;
     #endif
     delayBuffer = nullptr;
-    usePSRAM = false;
+    useHeapAllocation = false;
+    preferredInternalAllocation = false;
   }
 
 public:
@@ -103,6 +107,16 @@ public:
     setFeedback(feedback);
   }
 
+  /** Override automatic memory preference on the next allocation (ESP32).
+   *  By default small delay lines prefer internal RAM within the shared budget.
+   *  True explicitly requests internal RAM; false requests PSRAM first.
+   *  Both retain the ordinary heap fallback. Existing storage is unaffected.
+   */
+  void setPreferInternalMemory(bool enabled) { internalMemoryPreference = enabled ? 1 : -1; }
+
+  /** True when an automatic or explicit preferred internal-RAM allocation succeeded. */
+  bool usesPreferredInternalMemory() const { return preferredInternalAllocation; }
+
   /**
    * Set the maximum delay time in milliseconds
    * @param maxDelayTime The maximum delay time in milliseconds
@@ -124,18 +138,33 @@ public:
     delayBufferSize_samples = maxDelayTime_ms * SAMPLE_RATE * 0.001;
 
     #if IS_ESP32()
-      // Try PSRAM allocation with size checking (silent for delay buffers)
-      delayBuffer = psramAllocInt16(delayBufferSize_samples, nullptr);
-      usePSRAM = delayBuffer != nullptr;
+      if (internalMemoryPreference > 0 && delayBufferSize_samples > 0) {
+        delayBuffer = static_cast<int16_t*>(heap_caps_malloc(
+            (size_t)delayBufferSize_samples * sizeof(int16_t),
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        preferredInternalAllocation = delayBuffer != nullptr;
+        useHeapAllocation = preferredInternalAllocation;
+      }
+      // Short delay lines use the bounded automatic preference by default.
+      if (!delayBuffer && internalMemoryPreference == 0) {
+        delayBuffer = static_cast<int16_t*>(M16MemoryDetail::trySmallInternal(
+            (size_t)delayBufferSize_samples * sizeof(int16_t)));
+        preferredInternalAllocation = delayBuffer != nullptr;
+        useHeapAllocation = preferredInternalAllocation;
+      }
+      // Try PSRAM allocation with size checking (silent for delay buffers).
       if (!delayBuffer) {
-        // Fallback to regular RAM — use nothrow so a failed alloc returns nullptr
-        // instead of calling abort() and triggering SW_CPU_RESET on low-heap boards
+        delayBuffer = psramAllocInt16(delayBufferSize_samples, nullptr);
+        useHeapAllocation = delayBuffer != nullptr;
+      }
+      if (!delayBuffer) {
+        // Fallback to regular heap; a failed allocation returns nullptr.
         delayBuffer = new(std::nothrow) int16_t[delayBufferSize_samples];
-        usePSRAM = false;
+        useHeapAllocation = false;
       }
     #else
       delayBuffer = new(std::nothrow) int16_t[delayBufferSize_samples];
-      usePSRAM = false;
+      useHeapAllocation = false;
     #endif
 
     if (!delayBuffer) {
@@ -329,35 +358,28 @@ public:
 	*/
 	inline
 	int16_t next(int32_t inValue) {
-    int16_t result = 0;
-    M16_ATOMIC_GUARD_BLOCKING(_delLock, {
-      int32_t outValue = 0;
-      if (delayTime_samples > 0) {
-        outValue = read();
-        if (outValue > MAX_16) outValue = MAX_16;
-        if (outValue < MIN_16) outValue = MIN_16;
-      }
-      if (delayFeedback) {
-        inValue = inValue + ((outValue * feedbackLevel + 512)>>10);
-      }
-      if (inValue > MAX_16) inValue =  MAX_16;
-      if (inValue < MIN_16) inValue = MIN_16;
-      write(inValue);
-      result = outValue;
-    });
-    return result;
+    int32_t outValue = 0;
+    if (delayTime_samples > 0) {
+      outValue = read();
+      if (outValue > MAX_16) outValue = MAX_16;
+      if (outValue < MIN_16) outValue = MIN_16;
+    }
+    if (delayFeedback) {
+      const int16_t feedback = feedbackLevel;
+      inValue = inValue + ((outValue * feedback + 512)>>10);
+    }
+    if (inValue > MAX_16) inValue =  MAX_16;
+    if (inValue < MIN_16) inValue = MIN_16;
+    write(inValue);
+    return outValue;
   }
 
   /** Process separate dry and delay-send inputs, matching BBD's interface. */
   inline int16_t next(int32_t dryInput, int32_t delaySendInput) {
-    int16_t result = 0;
-    M16_ATOMIC_GUARD_BLOCKING(_delLock, {
-      result = nextUnlocked(dryInput, delaySendInput);
-    });
-    return result;
+    return nextUnlocked(dryInput, delaySendInput);
   }
 
-  /** Process one sample without acquiring the delay-state lock.
+  /** Process one sample using the same single-owner processing as next().
    * Use only when exactly one audio core owns this delay instance. Control-rate
    * parameter setters may still update naturally aligned target values.
    */
@@ -365,7 +387,7 @@ public:
     return nextUnlocked(inValue, inValue);
   }
 
-  /** Process separate dry and delay-send inputs without acquiring the lock. */
+  /** Process separate dry and delay-send inputs using the same single-owner processing. */
   inline int16_t nextUnlocked(int32_t dryInput, int32_t delaySendInput) {
     int32_t outValue = 0;
     const unsigned int activeDelaySamples =
@@ -473,6 +495,43 @@ public:
     return (outValue * outputLevel)>>10;
   }
 
+  /** Read adjacent raw delay taps with Q15 linear interpolation.
+   *  Fraction 0 is the configured tap; 32768 is one sample older.
+   *  Bypasses read filtering and level scaling; use for custom feedback
+   *  loops where those operations are performed explicitly.
+   *  Optional validHistory is the number of samples written since a logical
+   *  reset. Unwritten history reads as zero without clearing the buffer.
+   *  Only the audio owner may advance or resize this delay.
+   */
+  inline int16_t readInterpolatedRaw(int fractionQ15, uint32_t validHistory = UINT32_MAX) {
+    const unsigned int delaySamples =
+        #if IS_ESP32() || IS_RP2040()
+        delayTime_samples.load(std::memory_order_relaxed);
+        #else
+        delayTime_samples;
+        #endif
+    return readInterpolatedRawAt(delaySamples, fractionQ15, validHistory);
+  }
+
+  /** Read an explicit fractional delay tap without changing the configured
+   *  delay time or allocating memory. Useful for smoothly modulated feedback.
+   *  The caller must allocate enough delay history before audio starts.
+   */
+  inline int16_t readInterpolatedRawAt(unsigned int delaySamples, int fractionQ15,
+                                      uint32_t validHistory = UINT32_MAX) {
+    if (!delayBuffer || delayBufferSize_samples == 0) return 0;
+    const int fraction = max(0, min(32768, fractionQ15));
+    const unsigned int distance = min(delaySamples, delayBufferSize_samples - 1);
+    if (validHistory < distance || validHistory == 0) return 0;
+    int index = (int)writePos - (int)distance;
+    if (index < 0) index += delayBufferSize_samples;
+    const int32_t newer = delayBuffer[index];
+    if (fraction == 0) return (int16_t)newer;
+    const int olderIndex = index == 0 ? delayBufferSize_samples - 1 : index - 1;
+    const int32_t older = validHistory > distance ? delayBuffer[olderIndex] : 0;
+    return (int16_t)(newer + (older - newer) * fraction / 32768);
+  }
+
   /** Write to the buffer at pos without incrementing the write index
   * @param inValue The signal input (MIN_16 to MAX-16)
   * @param pos The buffer write position in samples (0 - buffer size)
@@ -493,7 +552,7 @@ public:
     if (!delayBuffer) return;  
     if (delayBufferSize_samples == 0) return;  // Prevent divide by zero
     delayBuffer[writePos] = min(MAX_16, max(MIN_16, inValue));
-    writePos = (writePos + 1) % delayBufferSize_samples;
+    if (++writePos >= delayBufferSize_samples) writePos = 0;
   }
 };
 
