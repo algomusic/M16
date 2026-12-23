@@ -10,7 +10,7 @@ Osc osc1;
 Env ampEnv1;
 unsigned long noteDelta = 600;
 
-unsigned long msNow, noteTime, envTime, sweepTime;
+unsigned long msNow, noteTime, sweepTime;
 int scale[] = {0, 3, 5, 7, 10}; // minor pentatonic
 float scanRate = 1.0;
 int scanDir = -1;
@@ -68,11 +68,6 @@ void loop() {
     if (scanRate <= 0.1) { scanDir = 1; scanRate = 0.1; }
     if (scanRate >= 1.0) { scanDir = -1; scanRate = 1.0; }
     delay1.setScanRate(scanRate);
-  }
-
-  if (msNow > envTime) {
-    envTime = msNow + 4;
-    ampEnv1.next();
   }
 }
 
