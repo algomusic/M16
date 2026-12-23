@@ -16,6 +16,8 @@
 #ifndef ALL_H_
 #define ALL_H_
 
+#include <new>
+
 class All {
 
   public:
@@ -77,6 +79,43 @@ class All {
       bufferWriteIndex = (bufferWriteIndex + 1) & bufferMask;
 
       return (int16_t)output;
+    }
+
+    /** Allocate the delay storage before audio starts for nextPrepared().
+     * Returns false if the requested power-of-two buffers cannot be allocated.
+     */
+    bool prepare(int16_t maxTimeMs) {
+      const float samples = maxTimeMs * 0.001f * SAMPLE_RATE;
+      if (samples < 2.0f || samples > 32768.0f) return false;
+      allpassSize = maxTimeMs;
+      createBuffers();
+      allpassInitiated = bufferSize_samples > 1;
+      return allpassInitiated;
+    }
+
+    /** Number of samples in the prepared delay buffers. */
+    uint16_t getBufferLength() const { return bufferSize_samples; }
+
+    /** Audio-owner allpass with caller-prepared integer delay and signed Q10
+     * feedback (-1023 to 1023). No allocation or coefficient conversion takes
+     * place here. A valid-history count permits a logical reset on note-on.
+     * Delay zero, or unavailable storage, passes the input through unchanged.
+     * Use prepare() before audioStart(); this path owns the buffer cursor.
+     */
+    inline int16_t nextPrepared(int16_t input, uint16_t delaySamples,
+                                int16_t feedbackQ10, uint32_t validHistory = UINT32_MAX) {
+      if (delaySamples == 0 || bufferSize_samples < 2 || !inputBuffer || !outputBuffer)
+        return input;
+      const uint16_t distance = min(delaySamples, (uint16_t)(bufferSize_samples - 1));
+      const uint16_t readIndex = (bufferWriteIndex - distance) & bufferMask;
+      const int32_t delX = validHistory >= distance ? inputBuffer[readIndex] : 0;
+      const int32_t delY = validHistory >= distance ? outputBuffer[readIndex] : 0;
+      const int16_t output = clip16(((-feedbackQ10 * input + 512) >> 10) + delX +
+                                   ((feedbackQ10 * delY + 512) >> 10));
+      inputBuffer[bufferWriteIndex] = input;
+      outputBuffer[bufferWriteIndex] = output;
+      bufferWriteIndex = (bufferWriteIndex + 1) & bufferMask;
+      return output;
     }
 
     /** Set the feedback level of the allpass filter.
@@ -207,11 +246,11 @@ class All {
     int16_t* outputBuffer = nullptr;
     uint16_t bufferWriteIndex = 0;
     uint16_t bufferReadIndex = 0;
-    bool usePSRAM = false;
+    bool useHeapAllocation = false;
 
     void releaseBuffers() {
       #if IS_ESP32()
-        if (usePSRAM) {
+        if (useHeapAllocation) {
           if (inputBuffer) free(inputBuffer);
           if (outputBuffer) free(outputBuffer);
         } else {
@@ -224,7 +263,7 @@ class All {
       #endif
       inputBuffer = nullptr;
       outputBuffer = nullptr;
-      usePSRAM = false;
+      useHeapAllocation = false;
     }
 
     // Second-order allpass state
@@ -261,33 +300,29 @@ class All {
 
       // Allocate buffers
       #if IS_ESP32()
-        // Check if enough PSRAM for both buffers with headroom
-        size_t totalSize = bufferSize_samples * sizeof(int16_t) * 2;
-        if (isPSRAMAvailable() && getFreePSRAM() > totalSize + (totalSize / 10)) {
-          inputBuffer = psramAllocInt16(bufferSize_samples, nullptr);
-          outputBuffer = psramAllocInt16(bufferSize_samples, nullptr);
-          if (!inputBuffer || !outputBuffer) {
-            // Fallback to regular RAM
-            if (inputBuffer) { free(inputBuffer); inputBuffer = nullptr; }
-            if (outputBuffer) { free(outputBuffer); outputBuffer = nullptr; }
-            usePSRAM = false;
-          } else {
-            usePSRAM = true;
-          }
+        inputBuffer = M16MemoryDetail::allocateDspInt16(bufferSize_samples);
+        outputBuffer = M16MemoryDetail::allocateDspInt16(bufferSize_samples);
+        if (!inputBuffer || !outputBuffer) {
+          free(inputBuffer);
+          free(outputBuffer);
+          inputBuffer = outputBuffer = nullptr;
+        } else {
+          useHeapAllocation = true;
         }
         if (!inputBuffer) {
-          inputBuffer = new int16_t[bufferSize_samples]();
+          inputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
         }
         if (!outputBuffer) {
-          outputBuffer = new int16_t[bufferSize_samples]();
+          outputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
         }
       #else
-        inputBuffer = new int16_t[bufferSize_samples]();
-        outputBuffer = new int16_t[bufferSize_samples]();
+        inputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
+        outputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
       #endif
 
       if (!inputBuffer || !outputBuffer) {
         Serial.println("ERROR: Allpass buffer allocation failed!");
+        releaseBuffers();
         bufferSize_samples = 0;
         bufferMask = 0;
         return;
@@ -300,9 +335,6 @@ class All {
 
     /** Initialize the allpass filter */
     void initAllpass() {
-      #if IS_ESP32()
-        usePSRAM = isPSRAMAvailable();
-      #endif
       createBuffers();
       allpassInitiated = true;
     }
