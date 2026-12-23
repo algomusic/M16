@@ -12,9 +12,9 @@ int16_t panLevelL = panLeft(panPos) * 1024; // 0 - 1024
 int16_t panLevelR = panRight(panPos) * 1024;
 unsigned long msNow = millis();
 unsigned long pitchTime = msNow;
-unsigned long envTime = msNow;
+unsigned long panTime = msNow;
 unsigned long pitchDelta = 1000;
-unsigned long envDelta = 4;
+unsigned long panDelta = 4;
 int8_t sweep = 2; // 0 to left, 1 to right, 2 no sweep
 
 void setup() {
@@ -30,9 +30,8 @@ void setup() {
 void loop() {
   msNow = millis();
 
-  if (msNow - envTime >= envDelta) {
-      envTime += envDelta; 
-    ampEnv1.next();
+  if (msNow - panTime >= panDelta) {
+      panTime += panDelta; 
     if (sweep < 2) {
       if (sweep == 0) panPos = max(0.0d, panPos - 0.0001);
       if (sweep == 1) panPos = min(1.0d, panPos + 0.0001);
