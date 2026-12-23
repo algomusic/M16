@@ -102,9 +102,6 @@ class FX {
     }
 
   public:
-    #if IS_ESP32() || IS_RP2040()
-    std::atomic<bool> _fxLock{false};
-    #endif
 
     /** Constructor. */
     FX() {}
@@ -285,6 +282,23 @@ class FX {
      */
     inline
     int16_t softLimit(int32_t sample_in, float threshold = 0.85f) {
+      // The standard knee is fixed. Use a bounded integer parabola so loud
+      // samples do not incur a floating-point division on the audio thread.
+      // Rounding the knee entrance to the nearest sample changes the legacy
+      // result by at most one 16-bit sample unit.
+      if (threshold == 0.85f) {
+        constexpr uint32_t knee = (MAX_16 * 85 + 50) / 100;
+        constexpr uint32_t headroom = MAX_16 - knee;
+        constexpr uint32_t denominator = 4 * headroom;
+        const bool negative = sample_in < 0;
+        const uint32_t magnitude = negative ? 0u - (uint32_t)sample_in : (uint32_t)sample_in;
+        if (magnitude <= knee) return (int16_t)sample_in;
+        if (magnitude >= knee + 2 * headroom) return negative ? MIN_16 : MAX_16;
+        const uint32_t delta = magnitude - knee;
+        // Truncate the resulting positive magnitude, as in the float path.
+        const int32_t limited = magnitude - (delta * delta + denominator - 1) / denominator;
+        return (int16_t)(negative ? -limited : limited);
+      }
       threshold = max(0.0f, min(1.0f, threshold));
       const float thresholdLevel = threshold * MAX_16;
       const float magnitude = (sample_in >= 0)
@@ -346,6 +360,61 @@ class FX {
 
       const int32_t shaped = (int32_t)(output * MAX_16 + 0.5f);
       return (int16_t)clip16(sample_in < 0 ? -shaped : shaped);
+    }
+
+    /** Precomputed coefficients for repeated broken-parabolic saturation.
+     *  Prepare at control rate with prepareBrokenParSat(), then pass the
+     *  result to brokenParSatPrepared() for audio-rate processing.
+     */
+    struct BrokenParSatShape {
+      struct Side {
+        float ceiling = 0.0f;
+        float linearEnd = 0.0f;
+        float curveEnd = 0.0f;
+        float curvature = 0.0f;
+      };
+      Side positive, negative;
+    };
+
+    static BrokenParSatShape prepareBrokenParSat(float level = 1.0f,
+                                                   float hardness = 0.5f,
+                                                   float symmetry = 0.0f) {
+      if (!isfinite(level)) level = 0.0f;
+      if (!isfinite(hardness)) hardness = 0.5f;
+      if (!isfinite(symmetry)) symmetry = 0.0f;
+      level = max(0.0f, level);
+      hardness = max(0.0f, min(1.0f, hardness));
+      symmetry = max(-1.0f, min(1.0f, symmetry));
+      BrokenParSatShape shape;
+      auto prepareSide = [hardness](float sideLevel) {
+        BrokenParSatShape::Side side;
+        side.ceiling = sideLevel * MAX_16;
+        side.linearEnd = side.ceiling * hardness;
+        const float range = side.ceiling - side.linearEnd;
+        side.curveEnd = side.linearEnd + 2.0f * range;
+        side.curvature = range > 0.0f ? 0.25f / range : 0.0f;
+        return side;
+      };
+      shape.positive = prepareSide(level * (1.0f + symmetry));
+      shape.negative = prepareSide(level * (1.0f - symmetry));
+      return shape;
+    }
+
+    /** Same saturation curve with precomputed knees and reciprocal range.
+     *  No per-sample parameter clamping or floating-point division.
+     */
+    inline int16_t brokenParSatPrepared(int32_t sample, const BrokenParSatShape& shape) {
+      const BrokenParSatShape::Side& side = sample >= 0 ? shape.positive : shape.negative;
+      if (side.ceiling <= 0.0f) return 0;
+      const float magnitude = abs((float)sample);
+      if (magnitude <= side.linearEnd) return clip16(sample);
+      float output = side.ceiling;
+      if (magnitude < side.curveEnd) {
+        const float x = magnitude - side.linearEnd;
+        output = magnitude - x * x * side.curvature;
+      }
+      const int32_t rounded = (int32_t)(min((float)MAX_16, output) + 0.5f);
+      return (int16_t)(sample < 0 ? -rounded : rounded);
     }
 
     /** Soft Clipping (atan)
@@ -721,9 +790,7 @@ class FX {
   	*/
     inline
     void setShapeTable(int16_t * TABLE_NAME, int tableSize) {
-      if (shapeTable) { delete[] shapeTable; shapeTable = nullptr; }
-      shapeTableSize = tableSize;
-      shapeTable = new int16_t[shapeTableSize];
+      if (!TABLE_NAME || !prepareShapeTable(tableSize)) return;
       memcpy(shapeTable, TABLE_NAME, shapeTableSize * sizeof(int16_t));
       waveShaperStepInc = 65537.0 / shapeTableSize;
       waveShaperStepIncInv = 1.0f / waveShaperStepInc;
@@ -737,6 +804,7 @@ class FX {
     */
     inline
     int16_t waveShaper(int16_t sample_in, float amount) {
+      if (!shapeTable || shapeTableSize <= 0) return sample_in;
       int index = sample_in;
       if (shapeTableSize > 0) index = min(shapeTableSize-1, (int)max(0.0f, (sample_in + MAX_16) * waveShaperStepIncInv));
       int16_t sampVal = shapeTable[index];
@@ -769,9 +837,7 @@ class FX {
     */
     inline
     void setShapeTableSoftClip(float amount) {
-      if (shapeTable) { delete[] shapeTable; shapeTable = nullptr; }
-      shapeTableSize = TABLE_SIZE;
-      shapeTable = new int16_t[shapeTableSize]; // create a new waveshape table
+      if (!prepareShapeTable(TABLE_SIZE)) return;
       waveShaperStepInc = 65537.0 / shapeTableSize;
       waveShaperStepIncInv = 1.0f / waveShaperStepInc;
       
@@ -789,16 +855,14 @@ class FX {
     */
     inline
     void setShapeTableSigmoidCurve(float amount) {
-      if (shapeTable) { delete[] shapeTable; shapeTable = nullptr; } // remove any previous memory allocation
-      shapeTableSize = TABLE_SIZE;
-      shapeTable = new int16_t[shapeTableSize]; // create a new waveshape table
+      if (!prepareShapeTable(TABLE_SIZE)) return;
       waveShaperStepInc = 65537.0 / shapeTableSize;
       waveShaperStepIncInv = 1.0f / waveShaperStepInc;
       float tabInc = 1.0 / shapeTableSize * 2;
       for(int i=0; i<shapeTableSize * 0.5f; i++) {
         float sVal = pow(i * tabInc, amount);
         shapeTable[i] = sVal * MAX_16 - MAX_16;
-        shapeTable[TABLE_SIZE - i] = MAX_16 - sVal * MAX_16;
+        shapeTable[shapeTableSize - 1 - i] = MAX_16 - sVal * MAX_16;
       }
     }
 
@@ -809,9 +873,7 @@ class FX {
     */
     inline
     void setShapeTableJitter(float amount) {
-      if (shapeTable) { delete[] shapeTable; shapeTable = nullptr; } // remove any previous memory allocation
-      shapeTableSize = TABLE_SIZE;
-      shapeTable = new int16_t[shapeTableSize]; // create a new waveshape table
+      if (!prepareShapeTable(TABLE_SIZE)) return;
       waveShaperStepInc = 65537.0 / shapeTableSize;
       waveShaperStepIncInv = 1.0f / waveShaperStepInc;
       for(int i=0; i<shapeTableSize; i++) {
@@ -830,11 +892,9 @@ class FX {
       if (!reverbInitiated) {
         initReverb(reverbSize);
       }
-      M16_ATOMIC_GUARD(_fxLock, {
-        int16_t dry = clip16(audioIn);
-        processReverb(dry, dry);
-        reverbCached = mixReverbChannel(dry, (revWetL + revWetR) / 2, reverbMix);
-      });
+      int16_t dry = clip16(audioIn);
+      processReverb(dry, dry);
+      reverbCached = mixReverbChannel(dry, (revWetL + revWetR) / 2, reverbMix);
       return reverbCached;
     }
 
@@ -881,13 +941,11 @@ class FX {
 
       audioOutLeft = reverbCacheL;
       audioOutRight = reverbCacheR;
-      M16_ATOMIC_GUARD(_fxLock, {
-        processReverb(clip16(audioInLeft), clip16(audioInRight));
-        audioOutLeft = mixReverbChannel(audioInLeft, revWetL, renderMix);
-        audioOutRight = mixReverbChannel(audioInRight, revWetR, renderMix);
-        reverbCacheL = audioOutLeft;
-        reverbCacheR = audioOutRight;
-      });
+      processReverb(clip16(audioInLeft), clip16(audioInRight));
+      audioOutLeft = mixReverbChannel(audioInLeft, revWetL, renderMix);
+      audioOutRight = mixReverbChannel(audioInRight, revWetR, renderMix);
+      reverbCacheL = audioOutLeft;
+      reverbCacheR = audioOutRight;
     }
 
     /** Half-rate stereo reverb with interpolation for reduced CPU usage.
@@ -930,37 +988,34 @@ class FX {
         #endif
       }
 
-      // Default to cached smoothed output (used when lock not acquired)
+      // Preserve the smoothed output between reverb evaluations.
       audioOutLeft = reverbInterpSmoothL;
       audioOutRight = reverbInterpSmoothR;
 
-      // Non-blocking: losing core uses cached output above instead of spinning
-      M16_ATOMIC_GUARD(_fxLock, {
-        int32_t outL; int32_t outR;
-        reverbInterpToggle = !reverbInterpToggle;
+      int32_t outL; int32_t outR;
+      reverbInterpToggle = !reverbInterpToggle;
 
-        if (reverbInterpToggle) {
-          // Process reverb this sample
-          processReverb(clip16(audioInLeft), clip16(audioInRight));
-          outL = mixReverbChannel(audioInLeft, revWetL, renderMix);
-          outR = mixReverbChannel(audioInRight, revWetR, renderMix);
-          reverbInterpPrevL = outL;
-          reverbInterpPrevR = outR;
-        } else {
-          // Skip reverb processing, use previous output
-          outL = reverbInterpPrevL;
-          outR = reverbInterpPrevR;
-        }
+      if (reverbInterpToggle) {
+        // Process reverb this sample
+        processReverb(clip16(audioInLeft), clip16(audioInRight));
+        outL = mixReverbChannel(audioInLeft, revWetL, renderMix);
+        outR = mixReverbChannel(audioInRight, revWetR, renderMix);
+        reverbInterpPrevL = outL;
+        reverbInterpPrevR = outR;
+      } else {
+        // Skip reverb processing, use previous output
+        outL = reverbInterpPrevL;
+        outR = reverbInterpPrevR;
+      }
 
-        // Smooth output with 1-pole lowpass to reduce half-rate artifacts
-        reverbInterpSmoothL += (outL - reverbInterpSmoothL) >> 2;
-        reverbInterpSmoothR += (outR - reverbInterpSmoothR) >> 2;
-        audioOutLeft = reverbInterpSmoothL;
-        audioOutRight = reverbInterpSmoothR;
-      });
+      // Smooth output with 1-pole lowpass to reduce half-rate artifacts
+      reverbInterpSmoothL += (outL - reverbInterpSmoothL) >> 2;
+      reverbInterpSmoothR += (outR - reverbInterpSmoothR) >> 2;
+      audioOutLeft = reverbInterpSmoothL;
+      audioOutRight = reverbInterpSmoothR;
     }
 
-    /** Half-rate stereo reverb without the FX state lock.
+    /** Half-rate stereo reverb for the audio owner.
      * Use only when one dedicated audio core exclusively owns this FX object.
      * Call initReverbSafe() before audioStart() to keep allocation out of the
      * real-time callback. */
@@ -1055,32 +1110,36 @@ class FX {
           initReverb(reverbSize);
         #endif
       }
-      // Allpass and reverb processing under single guard — protects both allpass
-      // state (All has no locking) and reverb state from dual-core data races.
+      // Allpass and reverb state belong to the same renderer.
       audioOutLeft = reverb2SmoothL;
       audioOutRight = reverb2SmoothR;
-      M16_ATOMIC_GUARD(_fxLock, {
-        reverb2Toggle = !reverb2Toggle;
-        int32_t outL; int32_t outR;
-        if (reverb2Toggle) {
-          int32_t dryL = clip16(audioInLeft);
-          int32_t dryR = clip16(audioInRight);
-          int32_t summedMono = (dryL + dryR) / 2;
-          int32_t ap = allpass2.next(allpass1.next(summedMono));
-          processReverb(clip16((dryL + ap) / 2), clip16((dryR + ap) / 2));
-          outL = mixReverbChannel(dryL, revWetL, renderMix);
-          outR = mixReverbChannel(dryR, revWetR, renderMix);
-          reverbCacheL = outL;
-          reverbCacheR = outR;
-        } else {
-          outL = reverbCacheL;
-          outR = reverbCacheR;
-        }
-        reverb2SmoothL += (outL - reverb2SmoothL) >> 2;
-        reverb2SmoothR += (outR - reverb2SmoothR) >> 2;
-        audioOutLeft = reverb2SmoothL;
-        audioOutRight = reverb2SmoothR;
-      });
+      reverb2Toggle = !reverb2Toggle;
+      int32_t outL; int32_t outR;
+      if (reverb2Toggle) {
+        int32_t dryL = clip16(audioInLeft);
+        int32_t dryR = clip16(audioInRight);
+        // A Schroeder allpass has unity frequency response, but its
+        // instantaneous peak gain can approach 3. Two in series need
+        // up to 9x headroom in their 16-bit delay storage. Keep that
+        // headroom through the feedback tank and restore wet gain only
+        // after the tank so its recursive state cannot overload as easily.
+        const int32_t scaledL = dryL / REVERB2_HEADROOM;
+        const int32_t scaledR = dryR / REVERB2_HEADROOM;
+        const int32_t summedMono = (scaledL + scaledR) / 2;
+        const int32_t ap = allpass2.next(allpass1.next(summedMono));
+        processReverb(clip16((scaledL + ap) / 2), clip16((scaledR + ap) / 2));
+        outL = mixReverb2Channel(dryL, revWetL, renderMix);
+        outR = mixReverb2Channel(dryR, revWetR, renderMix);
+        reverbCacheL = outL;
+        reverbCacheR = outR;
+      } else {
+        outL = reverbCacheL;
+        outR = reverbCacheR;
+      }
+      reverb2SmoothL += (outL - reverb2SmoothL) >> 2;
+      reverb2SmoothR += (outR - reverb2SmoothR) >> 2;
+      audioOutLeft = reverb2SmoothL;
+      audioOutRight = reverb2SmoothR;
     }
 
     /** A Dattorro/Griesinger plate-style reverb following Plinky's modulated approch with shimmer.
@@ -1182,7 +1241,7 @@ class FX {
     inline bool initPVerb() {
       if (!pVerbBuffer) {
         #if IS_ESP32()
-        pVerbBuffer = psramAllocInt16(16384, "Plinky reverb");
+        pVerbBuffer = M16MemoryDetail::allocateDspInt16(16384, "Plinky reverb");
         #endif
         if (!pVerbBuffer) {
           pVerbBuffer = new(std::nothrow) int16_t[16384];
@@ -1342,16 +1401,14 @@ class FX {
         initChorus();
       }
       int16_t result = 0;
-      M16_ATOMIC_GUARD_BLOCKING(_fxLock, {
-        float chorusLfoVal = chorusLfo.next() * MAX_16_INV;
-        chorusDelay.setTime(chorusDelayTime + chorusLfoVal * chorusLfoWidth);
-        int32_t delVal = chorusDelay.next(audioIn);
-        int32_t inVal = (audioIn * (chorusMixInput))>>10;
-        delVal = (delVal * chorusMixDelay)>>10;
-        // Normalize output to prevent clipping
-        int32_t sum = inVal + delVal;
-        result = clip16((sum * chorusMixNorm)>>10);
-      });
+      float chorusLfoVal = chorusLfo.next() * MAX_16_INV;
+      chorusDelay.setTime(chorusDelayTime + chorusLfoVal * chorusLfoWidth);
+      int32_t delVal = chorusDelay.next(audioIn);
+      int32_t inVal = (audioIn * (chorusMixInput))>>10;
+      delVal = (delVal * chorusMixDelay)>>10;
+      // Normalize output to prevent clipping
+      int32_t sum = inVal + delVal;
+      result = clip16((sum * chorusMixNorm)>>10);
       return result;
     }
 
@@ -1367,39 +1424,37 @@ class FX {
       if (!chorusInitiated) {
         initChorus();
       }
-      M16_ATOMIC_GUARD_BLOCKING(_fxLock, {
-        // The delay lines use separate triangle oscillators sharing one table.
-        // The right modulation is inverted, while a small rate offset prevents
-        // their opposite-direction motion from repeating as a short pattern.
-        float chorusLfoVal = chorusLfo.next() * MAX_16_INV;
-        float chorusLfoVal2 = chorusLfo2.next() * MAX_16_INV;
-        chorusDelay.setTime(chorusDelayTime + chorusLfoVal * chorusLfoWidth);
-        chorusDelay2.setTime(chorusDelayTime2 - chorusLfoVal2 * chorusLfoWidth);
-        int32_t delVal = chorusDelay.next(audioInLeft);
-        int32_t delVal2 = chorusDelay2.next(audioInRight);
-        int32_t inVal = (audioInLeft * (chorusMixInput))>>10;
-        int32_t inVal2 = (audioInRight * (chorusMixInput))>>10;
-        delVal = (delVal * chorusMixDelay)>>10;
-        delVal2 = (delVal2 * chorusMixDelay)>>10;
-        // Normalize output to prevent clipping
-        int32_t sumL = inVal + delVal;
-        int32_t sumR = inVal2 + delVal2;
-        int32_t wetL = clip16((sumL * chorusMixNorm)>>10);
-        int32_t wetR = clip16((sumR * chorusMixNorm)>>10);
-        // Mid/side width control applies only to the wet chorus. The dry path
-        // remains unchanged, so increasing spread does not move its centre.
-        int32_t wetMid = (wetL + wetR) >> 1;
-        int32_t wetSide = (wetL - wetR) >> 1;
-        wetSide = (wetSide * _chorusSpread) >> 10;
-        wetL = clip16(wetMid + wetSide);
-        wetR = clip16(wetMid - wetSide);
-        // Dry/wet blend controlled by setChorusMix()
-        audioOutLeft  = ((audioInLeft  * (1024 - _chorusMixLevel)) >> 10) + ((wetL * _chorusMixLevel) >> 10);
-        audioOutRight = ((audioInRight * (1024 - _chorusMixLevel)) >> 10) + ((wetR * _chorusMixLevel) >> 10);
-      });
+      // The delay lines use separate triangle oscillators sharing one table.
+      // The right modulation is inverted, while a small rate offset prevents
+      // their opposite-direction motion from repeating as a short pattern.
+      float chorusLfoVal = chorusLfo.next() * MAX_16_INV;
+      float chorusLfoVal2 = chorusLfo2.next() * MAX_16_INV;
+      chorusDelay.setTime(chorusDelayTime + chorusLfoVal * chorusLfoWidth);
+      chorusDelay2.setTime(chorusDelayTime2 - chorusLfoVal2 * chorusLfoWidth);
+      int32_t delVal = chorusDelay.next(audioInLeft);
+      int32_t delVal2 = chorusDelay2.next(audioInRight);
+      int32_t inVal = (audioInLeft * (chorusMixInput))>>10;
+      int32_t inVal2 = (audioInRight * (chorusMixInput))>>10;
+      delVal = (delVal * chorusMixDelay)>>10;
+      delVal2 = (delVal2 * chorusMixDelay)>>10;
+      // Normalize output to prevent clipping
+      int32_t sumL = inVal + delVal;
+      int32_t sumR = inVal2 + delVal2;
+      int32_t wetL = clip16((sumL * chorusMixNorm)>>10);
+      int32_t wetR = clip16((sumR * chorusMixNorm)>>10);
+      // Mid/side width control applies only to the wet chorus. The dry path
+      // remains unchanged, so increasing spread does not move its centre.
+      int32_t wetMid = (wetL + wetR) >> 1;
+      int32_t wetSide = (wetL - wetR) >> 1;
+      wetSide = (wetSide * _chorusSpread) >> 10;
+      wetL = clip16(wetMid + wetSide);
+      wetR = clip16(wetMid - wetSide);
+      // Dry/wet blend controlled by setChorusMix()
+      audioOutLeft  = ((audioInLeft  * (1024 - _chorusMixLevel)) >> 10) + ((wetL * _chorusMixLevel) >> 10);
+      audioOutRight = ((audioInRight * (1024 - _chorusMixLevel)) >> 10) + ((wetR * _chorusMixLevel) >> 10);
     }
 
-    /** Stereo chorus without FX/delay/oscillator state locks.
+    /** Stereo chorus for the audio owner.
      * Use only when one dedicated audio core exclusively owns this FX object. */
     inline void chorusStereoUnlocked(int32_t audioInLeft, int32_t audioInRight,
                                      int32_t &audioOutLeft, int32_t &audioOutRight) {
@@ -1602,6 +1657,28 @@ class FX {
       return clip16(mixed / 1024);
     }
 
+    static constexpr int REVERB2_HEADROOM = 9;
+
+    // Restore the Chamberlin wet gain in the wide dry/wet sum, rather than
+    // clipping the compensated wet signal before mix. The dry endpoint is
+    // unchanged; soft limiting protects the final 16-bit output.
+    inline int16_t mixReverb2Channel(int32_t dry, int32_t wet, int mix) {
+      if (mix == 0) return clip16(dry);
+      int32_t mixed = dry * (1024 - mix) + wet * (mix * REVERB2_HEADROOM);
+      mixed += (mixed >= 0) ? 512 : -512;
+      const int32_t sample = mixed / 1024;
+      const int32_t magnitude = abs(sample);
+      const int32_t knee = MAX_16 * 9 / 10;
+      if (magnitude <= knee) return (int16_t)sample;
+      // Smoothly approach full scale even when a very loud wet transient
+      // exceeds it several times over. This rational knee has unity slope
+      // at the start and avoids a flat hard ceiling; all products fit int32.
+      const int32_t headroom = MAX_16 - knee;
+      const int32_t limited = MAX_16 - headroom * headroom /
+                              (headroom + magnitude - knee);
+      return (int16_t)(sample < 0 ? -limited : limited);
+    }
+
     /** Fast approximation of e^(-x) for x >= 0
     * Uses (1 - x/n)^n approximation, accurate for 0 <= x <= 4
     */
@@ -1680,7 +1757,8 @@ class FX {
 
     int32_t revD1, revD2, revD3, revD4, revP1, revP2, revP3, revP4, revP5, revP6, revM3, revM4, revM5, revM6;
     int32_t revWetL = 0, revWetR = 0;
-    int16_t * shapeTable;
+    int16_t * shapeTable = nullptr;
+    bool shapeTableHeapAllocation = false;
     int shapeTableSize = 0;
     float waveShaperStepInc = MAX_16 * 2.0 * TABLE_SIZE_INV;
     float waveShaperStepIncInv;
@@ -1753,14 +1831,19 @@ class FX {
         int32_t over = detector - compThreshInt;
         int32_t compressedLevel = compThreshInt +
             (int32_t)(((int64_t)over * compInvRatioQ16) >> 16);
-        uint32_t compressionQ16 =
-            (uint32_t)(((uint64_t)compressedLevel << 16) / (uint32_t)detector);
-        gainQ16 = (uint32_t)(((uint64_t)compressionQ16 * compMakeupGainQ16) >> 16);
+        // Normal 16-bit audio and summed stereo returns usually fit a
+        // 32-bit numerator. Preserve the wide path for larger inputs.
+        uint32_t compressionQ16 = compressedLevel <= 65535
+            ? ((uint32_t)compressedLevel << 16) / (uint32_t)detector
+            : (uint32_t)(((uint64_t)compressedLevel << 16) / (uint32_t)detector);
+        gainQ16 = compMakeupGainQ16 == 65536 ? compressionQ16
+            : (uint32_t)(((uint64_t)compressionQ16 * compMakeupGainQ16) >> 16);
       }
       return gainQ16;
     }
 
     inline int32_t safeCompressionScaleInt(int32_t sample, uint32_t gainQ16) {
+      if (gainQ16 == 65536) return sample;
       int64_t output = ((int64_t)sample * gainQ16) >> 16;
       if (output > INT32_MAX) return INT32_MAX;
       if (output < INT32_MIN) return INT32_MIN;
@@ -1789,6 +1872,23 @@ class FX {
       chorusLfo2.setFreq(max(0.01f, chorusLfoRate * (1.0f + detune)));
     }
 
+    bool prepareShapeTable(int size) {
+      if (size <= 0) return false;
+      if (shapeTable && shapeTableSize == size) return true;
+      #if IS_ESP32()
+        if (shapeTableHeapAllocation) free(shapeTable);
+        else delete[] shapeTable;
+        shapeTable = M16MemoryDetail::allocateDspInt16((size_t)size);
+        shapeTableHeapAllocation = shapeTable != nullptr;
+        if (!shapeTable) shapeTable = new(std::nothrow) int16_t[size];
+      #else
+        delete[] shapeTable;
+        shapeTable = new(std::nothrow) int16_t[size];
+      #endif
+      shapeTableSize = shapeTable ? size : 0;
+      return shapeTable != nullptr;
+    }
+
     /** Set the reverb params */
     void initReverb() {
       initReverb(reverbSize);
@@ -1801,7 +1901,7 @@ class FX {
       // fast path can be selected if PSRAM/internal heap is exhausted.
       int16_t* storage = nullptr;
       #if IS_ESP32()
-      storage = psramAllocInt16(REV_BUF_SIZE * 4, "reverb buffers");
+      storage = M16MemoryDetail::allocateDspInt16(REV_BUF_SIZE * 4, "reverb buffers");
       #endif
       if (!storage) storage = new(std::nothrow) int16_t[REV_BUF_SIZE * 4]();
       if (!storage) return false;
@@ -2068,8 +2168,8 @@ class FX {
 
     void initChorus() {
       #if IS_ESP32()
-        // Try PSRAM allocation with size checking
-        chorusLfoTable = psramAllocInt16(FULL_TABLE_SIZE, "chorus LFO");
+        // Prefer internal RAM for a small LFO table; otherwise try PSRAM
+        chorusLfoTable = M16MemoryDetail::allocateDspInt16(FULL_TABLE_SIZE, "chorus LFO");
         if (!chorusLfoTable) {
           chorusLfoTable = new int16_t[FULL_TABLE_SIZE];
           Serial.println("Chorus LFO in regular RAM");
