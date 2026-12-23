@@ -17,6 +17,7 @@ void playNote() {
 
 void setup() {
   Serial.begin(115200);
+  audioSync.setInputPullDown(); // Optional internal bias for supported ADC pins.
   audioSync.setOutBpm(120);
   audioSync.setPPQN(2);
   audioSync.setPulseWidth(15);
