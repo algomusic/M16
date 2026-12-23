@@ -5,9 +5,8 @@
 
 Osc aOsc1;
 Env ampEnv;
-unsigned long msNow, changeTime, envTime;
+unsigned long msNow, changeTime;
 unsigned long changeDelta = 1000;
-unsigned long envDelta = 4;
 
 void setup() {
   Serial.begin(115200);
@@ -28,11 +27,6 @@ void loop() {
     aOsc1.noiseGen(grain);
     Serial.println(grain);
     ampEnv.start();
-  }
-
-  if (msNow - envTime >= envDelta) {
-    envTime += envDelta; 
-    ampEnv.next();
   }
 }
 
