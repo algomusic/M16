@@ -40,14 +40,12 @@ SVF filter1;
 Del delay1(500); // max delay time in ms
 Gain outputGain;
 unsigned long msNow = millis();
-unsigned long envTime = msNow;
 unsigned long glideTime = msNow;
 unsigned long noteOnTime = msNow;
 unsigned long noteOffTime = msNow;
 unsigned long ccTime = msNow;
 unsigned long noteDelta = 500;
 unsigned long ccDelta = 800;
-unsigned long envDelta = 4;
 unsigned long glideDelta = 21;
 float windowSize = 0;
 float nextFreq = 440;
@@ -133,10 +131,7 @@ void loop() {
     Serial.print(" Sent CC 7 value: ");Serial.print(ccVal);Serial.println();
   }
    
-  if (msNow - envTime >= envDelta) {
-    envTime += envDelta;
-    ampEnv1.next();
-  }
+
 
   if (msNow - glideTime >= glideDelta) {
     glideTime += glideDelta;
