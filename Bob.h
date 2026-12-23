@@ -54,6 +54,11 @@ public:
       }
     }
     #endif
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    if (_resetPending.load(std::memory_order_relaxed) &&
+        _resetPending.exchange(false, std::memory_order_acquire)) clearState();
+    #endif
+
 
     const float input = (float)clip16(samp) * MAX_16_INV;
 
@@ -241,8 +246,8 @@ public:
   /** Alias for getNormalisedCutoff for backwards compatibility */
   inline float getCutoff() const { return getNormalisedCutoff(); }
 
-  /** Enable cross-core protection for next(). Enabled by default.
-   * Set false only when one fixed audio partition owns this Bob instance.
+  /** Enable cross-core protection for next(). Disabled by default for one audio renderer.
+   * Enable only for legacy shared-instance code.
    * Parameter setters remain safe because their coefficients are read atomically.
    */
   void setThreadSafe(bool enable) { _threadSafe = enable; }
@@ -252,6 +257,15 @@ public:
 
   /** Reset filter state to zero */
   void reset() {
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    _resetPending.store(true, std::memory_order_release);
+    #else
+    clearState();
+    #endif
+  }
+
+private:
+  void clearState() {
     for (int i = 0; i < 4; i++) {
       z0_[i] = 0.0f;
       z1_[i] = 0.0f;
@@ -316,8 +330,9 @@ private:
 
   #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
   std::atomic<bool> _bobLock{false};
+  std::atomic<bool> _resetPending{false};
   #endif
-  bool _threadSafe = true;
+  bool _threadSafe = false;
   int16_t prevOutput_ = 0;
 
   static const uint8_t kInterpolation = 2;
