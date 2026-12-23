@@ -6,7 +6,7 @@
  *
  * Based on the Freeverb algorithm by Jezar at Dreampoint.
  * Optimized for microcontrollers: reduced filter count, bit-shift math,
- * int16_t buffers in regular RAM (PSRAM too slow for audio-rate access).
+ * int16_t buffers with bounded preference for internal RAM on ESP32.
  *
  * Standard quality: 4 parallel combs -> sum -> 2 series allpass -> output
  * High quality: 8 parallel combs -> sum -> 4 series allpass -> output (original Freeverb)
@@ -20,6 +20,8 @@
 
 #ifndef VERB_H_
 #define VERB_H_
+
+#include <new>
 
 // Maximum filter counts for high quality mode
 #define VERB_MAX_COMBS 8
@@ -39,12 +41,7 @@ public:
 
   /** Destructor */
   ~Verb() {
-    for (int i = 0; i < VERB_MAX_COMBS; i++) {
-      if (combBuf[i]) { delete[] combBuf[i]; combBuf[i] = nullptr; }
-    }
-    for (int i = 0; i < VERB_MAX_ALLPASS; i++) {
-      if (allpassBuf[i]) { delete[] allpassBuf[i]; allpassBuf[i] = nullptr; }
-    }
+    releaseBuffers();
   }
 
   /** Set quality mode - must be called BEFORE first reverb call
@@ -110,46 +107,23 @@ public:
     while (allpassBufSize <= maxAllpassDelay) allpassBufSize <<= 1;
     allpassBufMask = allpassBufSize - 1;
 
-    // Allocate buffers
-    #if IS_ESP32()
-      // Calculate total PSRAM needed for all buffers
-      size_t totalSize = (combBufSize * numCombs + allpassBufSize * numAllpass) * sizeof(int16_t);
-      bool usedPSRAM = false;
-
-      if (usePSRAM && isPSRAMAvailable() && getFreePSRAM() > totalSize + (totalSize / 10)) {
-        Serial.println("Verb: Using PSRAM for buffers");
-        usedPSRAM = true;
-        for (int i = 0; i < numCombs; i++) {
-          combBuf[i] = psramAllocInt16(combBufSize, nullptr);
-          if (!combBuf[i]) {
-            combBuf[i] = new int16_t[combBufSize]();
-          }
-        }
-        for (int i = 0; i < numAllpass; i++) {
-          allpassBuf[i] = psramAllocInt16(allpassBufSize, nullptr);
-          if (!allpassBuf[i]) {
-            allpassBuf[i] = new int16_t[allpassBufSize]();
-          }
-        }
+    // Each short delay can use the bounded internal-memory preference.
+    for (int i = 0; i < numCombs; i++) {
+      combBuf[i] = allocateBuffer(combBufSize);
+      if (!combBuf[i]) {
+        releaseBuffers();
+        Serial.println("ERROR: Verb buffer allocation failed");
+        return;
       }
-      if (!usedPSRAM) {
-        Serial.println("Verb: Using regular RAM for buffers");
-        for (int i = 0; i < numCombs; i++) {
-          combBuf[i] = new int16_t[combBufSize]();
-        }
-        for (int i = 0; i < numAllpass; i++) {
-          allpassBuf[i] = new int16_t[allpassBufSize]();
-        }
+    }
+    for (int i = 0; i < numAllpass; i++) {
+      allpassBuf[i] = allocateBuffer(allpassBufSize);
+      if (!allpassBuf[i]) {
+        releaseBuffers();
+        Serial.println("ERROR: Verb buffer allocation failed");
+        return;
       }
-    #else
-      // Non-ESP32: always use regular RAM
-      for (int i = 0; i < numCombs; i++) {
-        combBuf[i] = new int16_t[combBufSize]();
-      }
-      for (int i = 0; i < numAllpass; i++) {
-        allpassBuf[i] = new int16_t[allpassBufSize]();
-      }
-    #endif
+    }
 
     // Initialize filter states
     for (int i = 0; i < numCombs; i++) {
@@ -172,12 +146,13 @@ public:
 
   /** Set PSRAM preference for buffer allocation (ESP32 only)
    *  Must be called BEFORE init() or initVerbSafe()
-   *  @param use true to use PSRAM if available (default), false to use regular RAM
-   *  Note: PSRAM may have higher latency which could affect audio quality
+   *  @param use true to prefer PSRAM, false to request regular RAM
+   *  The default automatically prefers small internal buffers within the memory budget.
    */
   void setUsePSRAM(bool use) {
     if (!initialized) {
       usePSRAM = use;
+      automaticMemory = false;
     }
   }
 
@@ -233,6 +208,7 @@ public:
    */
   inline int16_t reverb(int32_t audioIn) {
     if (!initialized) init();
+    if (!initialized) return clip16(audioIn);
 
     audioIn = clip16(audioIn);
 
@@ -254,6 +230,11 @@ public:
   inline void reverbStereo(int32_t audioInLeft, int32_t audioInRight,
                            int32_t &audioOutLeft, int32_t &audioOutRight) {
     if (!initialized) init();
+    if (!initialized) {
+      audioOutLeft = clip16(audioInLeft);
+      audioOutRight = clip16(audioInRight);
+      return;
+    }
 
     audioInLeft = clip16(audioInLeft);
     audioInRight = clip16(audioInRight);
@@ -293,6 +274,7 @@ private:
   bool initialized;
   bool highQuality;       // true = 8+4, false = 4+2
   bool usePSRAM;
+  bool automaticMemory = true;
   int16_t wetMix;         // 0-1024
   int16_t dryMix;         // 0-1024
   int16_t roomSize;       // 0-1024 (feedback amount)
@@ -301,6 +283,39 @@ private:
   int16_t stereoWidth;    // 0-1024
   uint8_t numCombs;       // 4 or 8
   uint8_t numAllpass;     // 2 or 4
+
+  int16_t* allocateBuffer(size_t count) {
+    #if IS_ESP32()
+      int16_t* storage = nullptr;
+      if (automaticMemory) storage = M16MemoryDetail::allocateDspInt16(count);
+      else if (usePSRAM) storage = psramAllocInt16(count, nullptr);
+      else storage = static_cast<int16_t*>(heap_caps_calloc(
+          count, sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+      if (!storage) storage = static_cast<int16_t*>(calloc(count, sizeof(int16_t)));
+      return storage;
+    #else
+      return new(std::nothrow) int16_t[count]();
+    #endif
+  }
+
+  void releaseBuffers() {
+    for (int i = 0; i < VERB_MAX_COMBS; i++) {
+      #if IS_ESP32()
+        free(combBuf[i]);
+      #else
+        delete[] combBuf[i];
+      #endif
+      combBuf[i] = nullptr;
+    }
+    for (int i = 0; i < VERB_MAX_ALLPASS; i++) {
+      #if IS_ESP32()
+        free(allpassBuf[i]);
+      #else
+        delete[] allpassBuf[i];
+      #endif
+      allpassBuf[i] = nullptr;
+    }
+  }
 
   // Base delay times (at 44100Hz)
   uint16_t combDelayBase[VERB_MAX_COMBS];
