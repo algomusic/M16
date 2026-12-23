@@ -48,6 +48,11 @@ public:
       }
     }
     #endif
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    if (_resetPending.load(std::memory_order_relaxed) &&
+        _resetPending.exchange(false, std::memory_order_acquire)) clearState();
+    #endif
+
 
     const int32_t input = (int32_t)clip16(samp) * INPUT_TO_STATE_SCALE;
     const int32_t alpha = loadPublished(alphaQ_);
@@ -175,13 +180,22 @@ public:
     applyPitchTracking();
   }
 
-  /** Enable shared-instance protection. Enabled by default. */
+  /** Enable shared-instance protection. Disabled by default for one audio renderer. */
   void setThreadSafe(bool enable) { _threadSafe = enable; }
 
   float getFreq() const { return Fbase_; }
 
   /** Clear the filter history. */
   void reset() {
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    _resetPending.store(true, std::memory_order_release);
+    #else
+    clearState();
+    #endif
+  }
+
+private:
+  void clearState() {
     for (int i = 0; i < 4; ++i) {
       z0_[i] = 0;
       z1_[i] = 0;
@@ -218,8 +232,9 @@ private:
 
   #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
   std::atomic<bool> _bobiLock{false};
+  std::atomic<bool> _resetPending{false};
   #endif
-  bool _threadSafe = true;
+  bool _threadSafe = false;
   int16_t prevOutput_ = 0;
 
   int32_t alphaQ_ = 0;
