@@ -13,9 +13,7 @@ Verb reverb;
 
 unsigned long msNow = millis();
 unsigned long noteTime = msNow;
-unsigned long envTime = msNow;
 unsigned long noteDelta = 500;
-unsigned long envDelta = 4;
 
 int scale[] = {0, 2, 4, 7, 9, 0, 0, 0, 0, 0, 0, 0};
 
@@ -51,12 +49,6 @@ void loop() {
     osc.setPitch(pitch);
     env.start();
     Serial.println(pitch);
-  }
-
-  // Update envelope
-  if (msNow - envTime >= envDelta) {
-    envTime += envDelta;
-    env.next();
   }
 }
 
