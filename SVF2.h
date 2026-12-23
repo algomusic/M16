@@ -48,17 +48,11 @@ public:
 
   /** Reset all filter state to zero */
   void reset() {
-    buf0 = 0;
-    buf1 = 0;
-    low = 0;
-    band = 0;
-    high = 0;
-    notch = 0;
-    allpassPrevIn = 0;
-    allpassPrevOut = 0;
-    simplePrev = 0;
-    dcPrev = 0;
-    dcOut = 0;
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    _resetPending.store(true, std::memory_order_release);
+    #else
+    clearState();
+    #endif
   }
 
   /** Set filter resonance
@@ -183,6 +177,24 @@ public:
     publishCoefficients(newFInt, currentQ, newFeedback, loadGainComp());
   }
 
+  /** Update cutoff with the same exclusive audio owner as nextLPFExclusive()
+   * and nextFiltMixExclusive(). All coefficient access must use that owner.
+   */
+  inline void setNormalisedCutoffCoefficientExclusive(int32_t coefficient) {
+    int32_t newFInt = coefficient;
+    if (newFInt < 32) newFInt = 32;
+    else if (newFInt > 31457) newFInt = 31457;
+    int32_t delta = newFInt - fInt;
+    if (delta > -8 && delta < 8) return;
+    freq = (int32_t)(maxFreq * (newFInt * (1.0f / 32768.0f)));
+    fInt = newFInt;
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    _renderSequence = UINT32_MAX;
+    #endif
+    const int32_t currentQ = qInt;
+    fbInt = currentQ + ((int64_t)currentQ * (32768 + newFInt) >> 15);
+  }
+
   /** Alias for setNormalisedCutoff for backwards compatibility */
   inline void setCutoff(float cutoff_val) { setNormalisedCutoff(cutoff_val); }
 
@@ -199,17 +211,7 @@ public:
    * @return Filtered sample
    */
   inline int16_t nextLPF(int32_t input) {
-    input = clip16(input);
-    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-    M16_ATOMIC_GUARD_BLOCKING(_svfLock, {
-      calcFilter(input);
-      prevOutput_ = clip16(low);
-    });
-    #else
-    calcFilter(input);
-    prevOutput_ = clip16(low);
-    #endif
-    return prevOutput_;
+    return nextLPFUnlocked(input);
   }
 
   /** Calculate next filter sample (alias for nextLPF)
@@ -222,14 +224,25 @@ public:
 
   /** @return Current lowpass output without advancing filter */
   inline int16_t currentLPF() {
+    applyPendingReset();
     return clip16(low);
   }
 
-  /** Calculate the next lowpass sample without acquiring the state lock.
+  /** Calculate the next lowpass sample with single-owner state progression.
    * Use only when exactly one audio core owns this filter instance. */
   inline int16_t nextLPFUnlocked(int32_t input) {
     input = clip16(input);
     calcFilter(input);
+    prevOutput_ = clip16(low);
+    return prevOutput_;
+  }
+
+  /** Lowpass for an instance owned entirely by one audio task.
+   *  Both coefficient setters and filter state must have the same owner.
+   *  Avoids the lock and inter-core coefficient snapshot on every sample.
+   */
+  inline int16_t nextLPFExclusive(int32_t input) {
+    calcFilterWithCoefficients(clip16(input), fInt, fbInt, gainCompInt);
     prevOutput_ = clip16(low);
     return prevOutput_;
   }
@@ -239,25 +252,16 @@ public:
    * @return Filtered sample
    */
   inline int16_t nextHPF(int32_t input) {
-    input = clip16(input);
-    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-    M16_ATOMIC_GUARD_BLOCKING(_svfLock, {
-      calcFilter(input);
-      prevOutput_ = clip16(high);
-    });
-    #else
-    calcFilter(input);
-    prevOutput_ = clip16(high);
-    #endif
-    return prevOutput_;
+    return nextHPFUnlocked(input);
   }
 
   /** @return Current highpass output without advancing filter */
   inline int16_t currentHPF() {
+    applyPendingReset();
     return clip16(high);
   }
 
-  /** Calculate the next highpass sample without acquiring the state lock.
+  /** Calculate the next highpass sample with single-owner state progression.
    * Use only when exactly one audio core owns this filter instance. */
   inline int16_t nextHPFUnlocked(int32_t input) {
     input = clip16(input);
@@ -271,20 +275,10 @@ public:
    * @return Filtered sample
    */
   inline int16_t nextBPF(int32_t input) {
-    input = clip16(input);
-    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-    M16_ATOMIC_GUARD_BLOCKING(_svfLock, {
-      calcFilter(input);
-      prevOutput_ = clip16(band);
-    });
-    #else
-    calcFilter(input);
-    prevOutput_ = clip16(band);
-    #endif
-    return prevOutput_;
+    return nextBPFUnlocked(input);
   }
 
-  /** Calculate the next bandpass sample without acquiring the state lock.
+  /** Calculate the next bandpass sample with single-owner state progression.
    * Use only when one audio core exclusively owns this filter instance, such
    * as an even/odd voice partition. Parameter coefficients are still loaded
    * atomically, so control-rate setFreq()/setRes() updates remain visible.
@@ -300,6 +294,7 @@ public:
 
   /** @return Current bandpass output without advancing filter */
   inline int16_t nextBPF() {
+    applyPendingReset();
     return clip16(band);
   }
 
@@ -309,17 +304,7 @@ public:
    * @return Filtered sample
    */
   inline int16_t nextFiltMix(int32_t input, float mix) {
-    input = clip16(input);
-    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-    M16_ATOMIC_GUARD_BLOCKING(_svfLock, {
-      calcFilter(input);
-      prevOutput_ = mixFilterOutput(mix);
-    });
-    #else
-    calcFilter(input);
-    prevOutput_ = mixFilterOutput(mix);
-    #endif
-    return prevOutput_;
+    return nextFiltMixUnlocked(input, mix);
   }
 
   /** Filter mix without a state lock. Only one audio core may advance or
@@ -332,10 +317,22 @@ public:
     return prevOutput_;
   }
 
+  /** Filter mix for one audio task that owns all coefficient and state access. */
+  inline int16_t nextFiltMixExclusive(int32_t input, float mix) {
+    calcFilterWithCoefficients(clip16(input), fInt, fbInt, gainCompInt);
+    prevOutput_ = mixFilterOutput(mix);
+    return prevOutput_;
+  }
+
   /** True when the state used by the low/band/high filter is exactly silent.
    * Call only from the exclusive owner of this filter's audio state.
    */
-  inline bool isSilentUnlocked() const { return buf0 == 0 && buf1 == 0; }
+  inline bool isSilentUnlocked() const {
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    if (_resetPending.load(std::memory_order_acquire)) return true;
+    #endif
+    return buf0 == 0 && buf1 == 0;
+  }
 
   /** Drain an unused filter with zero input, without calculating a mix. If
    * fixed-point rounding leaves the state stationary, clear that residual so
@@ -345,7 +342,7 @@ public:
     const int32_t previous0 = buf0, previous1 = buf1;
     calcFilter(0);
     if (buf0 == previous0 && buf1 == previous1) {
-      reset();
+      clearState();
       prevOutput_ = 0;
     }
   }
@@ -355,6 +352,7 @@ public:
    * @return Filtered sample
    */
   inline int16_t nextAllpass(int32_t input) {
+    applyPendingReset();
     input = clip16(input);
     int32_t output = input + allpassPrevIn - allpassPrevOut;
     allpassPrevIn = input;
@@ -377,22 +375,36 @@ public:
    * @return Filtered sample
    */
   inline int16_t nextNotch(int32_t input) {
-    input = clip16(input);
-    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-    M16_ATOMIC_GUARD_BLOCKING(_svfLock, {
-      calcFilter(input);
-      int32_t n = notch;
-      prevOutput_ = max(-MAX_16, (int)min((int32_t)MAX_16, n));
-    });
-    #else
-    calcFilter(input);
-    int32_t n = notch;
-    prevOutput_ = max(-MAX_16, (int)min((int32_t)MAX_16, n));
-    #endif
+    calcFilter(clip16(input));
+    prevOutput_ = max(-MAX_16, (int)min((int32_t)MAX_16, (int32_t)notch));
     return prevOutput_;
   }
 
 private:
+  void clearState() {
+    buf0 = 0;
+    buf1 = 0;
+    low = 0;
+    band = 0;
+    high = 0;
+    notch = 0;
+    allpassPrevIn = 0;
+    allpassPrevOut = 0;
+    simplePrev = 0;
+    dcPrev = 0;
+    dcOut = 0;
+  }
+
+  inline void applyPendingReset() {
+    #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+    if (_resetPending.load(std::memory_order_relaxed) &&
+        _resetPending.exchange(false, std::memory_order_acquire)) {
+      clearState();
+      prevOutput_ = 0;
+    }
+    #endif
+  }
+
   inline int16_t mixFilterOutput(float mix) const {
     int32_t sum;
     if (mix == 0.0f) sum = low;
@@ -465,14 +477,15 @@ private:
   }
 
   #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-  std::atomic<bool> _svfLock{false};
+  std::atomic<bool> _resetPending{false};
+  uint32_t _renderSequence = UINT32_MAX;
   std::atomic<uint32_t> _coefficientSequence{0};
   std::atomic<uint32_t> _coefficientReadFallbacks{0};
   int32_t _renderF = 0, _renderFeedback = 0, _renderGain = 32768;
   #endif
   int16_t prevOutput_ = 0;  // Last output for lock-miss fallback
 
-  // volatile: ensure cross-core visibility on dual-core ESP32 (no CPU overhead)
+  // Sample state is owned by the audio renderer.
   volatile int32_t low = 0;
   volatile int32_t band = 0;
   volatile int32_t high = 0;
@@ -491,7 +504,7 @@ private:
   int32_t gainCompInt = 32768;  // Resonance-dependent gain compensation
 
   // Filter state as 15-bit fixed-point (scaled by 32768)
-  // volatile: ensure cross-core visibility on dual-core ESP32 (no CPU overhead)
+  // Sample state is owned by the audio renderer.
   volatile int32_t buf0 = 0;
   volatile int32_t buf1 = 0;
 
@@ -549,30 +562,37 @@ private:
    *  All arithmetic in 15-bit fixed-point (32768 = 1.0)
    *  Input expected in range -32767 to 32767, treated as -1.0 to 1.0
    */
+  #if defined(IRAM_ATTR)
+  __attribute__((always_inline))
+  #endif
   inline void calcFilter(int32_t input) {
     // Cache coefficients atomically to prevent race conditions with setFreq()/setRes()
     // This ensures we use a consistent set of coefficients for the entire sample
     int32_t cached_fInt, cached_fbInt, cached_gainCompInt;
     #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-    // calcFilter is serialized by the normal API's state lock, or exclusively
-    // owned by the caller of an Unlocked method. Keep its last coherent tuple.
-    bool accepted = false;
-    for (uint8_t attempt = 0; attempt < 2; ++attempt) {
-      uint32_t before = _coefficientSequence.load(std::memory_order_acquire);
-      if (before & 1U) continue;
-      int32_t f = __atomic_load_n(&fInt, __ATOMIC_RELAXED);
-      int32_t feedback = __atomic_load_n(&fbInt, __ATOMIC_RELAXED);
-      int32_t gain = __atomic_load_n(&gainCompInt, __ATOMIC_RELAXED);
-      std::atomic_thread_fence(std::memory_order_acquire);
-      if (before == _coefficientSequence.load(std::memory_order_acquire)) {
-        _renderF = f;
-        _renderFeedback = feedback;
-        _renderGain = gain;
-        accepted = true;
-        break;
+    // Only the audio renderer owns the cached coefficients and filter state.
+    // The unchanged fast path needs just one acquire load.
+    const uint32_t sequence = _coefficientSequence.load(std::memory_order_relaxed);
+    if (sequence != _renderSequence || (sequence & 1U)) {
+      bool accepted = false;
+      for (uint8_t attempt = 0; attempt < 2; ++attempt) {
+        uint32_t before = _coefficientSequence.load(std::memory_order_acquire);
+        if (before & 1U) continue;
+        int32_t f = __atomic_load_n(&fInt, __ATOMIC_RELAXED);
+        int32_t feedback = __atomic_load_n(&fbInt, __ATOMIC_RELAXED);
+        int32_t gain = __atomic_load_n(&gainCompInt, __ATOMIC_RELAXED);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (before == _coefficientSequence.load(std::memory_order_acquire)) {
+          _renderF = f;
+          _renderFeedback = feedback;
+          _renderGain = gain;
+          _renderSequence = before;
+          accepted = true;
+          break;
+        }
       }
+      if (!accepted) _coefficientReadFallbacks.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!accepted) _coefficientReadFallbacks.fetch_add(1, std::memory_order_relaxed);
     cached_fInt = _renderF;
     cached_fbInt = _renderFeedback;
     cached_gainCompInt = _renderGain;
@@ -582,25 +602,37 @@ private:
     cached_gainCompInt = gainCompInt;
     #endif
 
-    // Apply resonance-dependent gain compensation to prevent clipping at high Q
-    int32_t in = ((int64_t)input * cached_gainCompInt) >> 15;
+    calcFilterWithCoefficients(input, cached_fInt, cached_fbInt, cached_gainCompInt);
+  }
 
-    // buf0 = buf0 + f * (in - buf0 + fb * (buf0 - buf1))
-    int32_t diff01 = buf0 - buf1;
-    int32_t fbTerm = ((int64_t)cached_fbInt * diff01) >> 15;
-    int32_t innerSum = in - buf0 + fbTerm;
-    buf0 += ((int64_t)cached_fInt * innerSum) >> 15;
+  inline void calcFilterWithCoefficients(int32_t input, int32_t cached_fInt,
+                                         int32_t cached_fbInt, int32_t cached_gainCompInt) {
+    applyPendingReset();
+    int32_t in;
+    if (cached_fbInt == 0 && cached_gainCompInt == 32768 &&
+        cached_fInt >= 0 && cached_fInt <= 32768 &&
+        buf0 >= -32768 && buf0 <= 32767 && buf1 >= -32768 && buf1 <= 32767) {
+      // With zero resonance this is two cascaded one-pole lowpasses. They
+      // stay within the signed input range, so 32-bit products are safe.
+      in = input;
+      buf0 += (cached_fInt * (in - buf0)) >> 15;
+      buf1 += (cached_fInt * (buf0 - buf1)) >> 15;
+    } else {
+      // Resonant or previously resonant state needs the wider products.
+      in = ((int64_t)input * cached_gainCompInt) >> 15;
+      const int32_t diff01 = buf0 - buf1;
+      const int32_t fbTerm = ((int64_t)cached_fbInt * diff01) >> 15;
+      const int32_t innerSum = in - buf0 + fbTerm;
+      buf0 += ((int64_t)cached_fInt * innerSum) >> 15;
+      buf1 += ((int64_t)cached_fInt * (buf0 - buf1)) >> 15;
 
-    // buf1 = buf1 + f * (buf0 - buf1)
-    buf1 += ((int64_t)cached_fInt * (buf0 - buf1)) >> 15;
-
-    // Prevent fixed-point overflow (equivalent to denormal flush)
-    // Clamp to reasonable range - increased headroom since input is gain-compensated
-    const int32_t LIMIT = 32767 * 8;  // 8x headroom for resonance peaks
-    if (buf0 > LIMIT) buf0 = LIMIT;
-    else if (buf0 < -LIMIT) buf0 = -LIMIT;
-    if (buf1 > LIMIT) buf1 = LIMIT;
-    else if (buf1 < -LIMIT) buf1 = -LIMIT;
+      // Retain headroom for resonance peaks while preventing overflow.
+      const int32_t LIMIT = 32767 * 8;
+      if (buf0 > LIMIT) buf0 = LIMIT;
+      else if (buf0 < -LIMIT) buf0 = -LIMIT;
+      if (buf1 > LIMIT) buf1 = LIMIT;
+      else if (buf1 < -LIMIT) buf1 = -LIMIT;
+    }
 
     // Calculate outputs (already in audio range)
     low = buf1;
