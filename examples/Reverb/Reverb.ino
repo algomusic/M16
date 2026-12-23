@@ -14,7 +14,6 @@ Verb verb;
 
 unsigned long msNow = millis();
 unsigned long noteTime = msNow;
-unsigned long envTime = msNow;
 unsigned long delTime = msNow;
 unsigned long noteDelta = 1000;
 int scale [] = {0, 2, 4, 5, 7, 9, 0, 0, 0, 0, 0};
@@ -35,17 +34,14 @@ void setup() {
   // reverb
   #if IS_ESP8266()
     effect1.setReverbSize(4); // quality and memory >= 1
-  #else // ESP32 or Pi Pico or Teensy 4
+  #else // ESP32 and RP2040
     effect1.setReverbSize(16); // quality and memory >= 1
   #endif
   effect1.setReverbLength(0.7); // 0.0 - 1.0
-  effect1.setReverbShimmer(0.0); // 0.0 - 1.0
+  verb.setReverbLength(0.95); // 0.0 - 1.0
   effect1.setReverbMix(0.4); // 0.0 - 1.0
-  // freeverb setuo if used
   verb.setReverbMix(0.7); // 0.0 - 1.0
   verb.setDampening(0.3); // 0.0 - 1.0
-  verb.setReverbLength(0.95); // 0.0 - 1.0
-  // pVerb setup if used
   effect1.initPVerb();
   effect1.setPVerbModulation(0.1); // 0.0 - 1.0
   effect1.setPVerbShimmer(0.6); // 0.0 - 1.0
@@ -71,11 +67,6 @@ void loop() {
     ampEnv1.setMaxLevel(rand(5) * 0.1 + 0.5);
     ampEnv1.start();
     Serial.print("Pitch: ");Serial.print(p);Serial.print(" Pan: ");Serial.println(pan);
-  }
-
-  if (msNow - envTime > 4 || msNow - envTime < 0) {
-    envTime = msNow;
-    ampEnv1.next();
   }
 }
 
