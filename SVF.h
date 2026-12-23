@@ -37,13 +37,11 @@ class SVF {
 
     /** Reset filter state to zero - useful for consistent attack transients */
     inline void reset() {
-      low = 0;
-      band = 0;
-      high = 0;
-      allpassPrevIn = 0;
-      allpassPrevOut = 0;
-      dcPrev = 0;
-      dcOut = 0;
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      _resetPending.store(true, std::memory_order_release);
+      #else
+      clearState();
+      #endif
     }
 
     /** Set how resonant the filter will be.
@@ -53,21 +51,35 @@ class SVF {
     void setRes(float resonance) {
       // Minimum 0.3 to avoid transient overshoot at low resonance
       float resClamp = max(0.3f, min(0.84f, resonance));
-      q = (int32_t)((1.0f - resClamp) * MAX_16);
-      scale = (int32_t)(sqrt(resClamp) * MAX_16);
+      int32_t newQ = (int32_t)((1.0f - resClamp) * MAX_16);
+      int32_t newScale = (int32_t)(sqrt(resClamp) * MAX_16);
       // Linear curve with floor - more attenuation at low res to prevent transient overshoot
       // Range: 0.8 at res=0.3 down to 0.3 floor at high res
       float resOffsetF = fmaxf(0.3f, 1.04f - resClamp * 0.8f);
-      resOffsetInt = (int32_t)(resOffsetF * 32768.0f);
+      int32_t newOffset = (int32_t)(resOffsetF * 32768.0f);
       // Resonance-dependent output gain - less boost at low res, more at high res
       // Range: ~0.7 at res=0.2 up to ~1.2 at res=0.84
       float gainCompF = 0.55f + resClamp * 0.75f;
-      gainCompInt = (int32_t)(gainCompF * 32768.0f);
+      int32_t newGain = (int32_t)(gainCompF * 32768.0f);
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      _resonanceSequence.fetch_add(1, std::memory_order_acq_rel);
+      __atomic_store_n(&q, newQ, __ATOMIC_RELAXED);
+      __atomic_store_n(&scale, newScale, __ATOMIC_RELAXED);
+      __atomic_store_n(&resOffsetInt, newOffset, __ATOMIC_RELAXED);
+      __atomic_store_n(&gainCompInt, newGain, __ATOMIC_RELAXED);
+      _resonanceSequence.fetch_add(1, std::memory_order_release);
+      #else
+      q = newQ; scale = newScale; resOffsetInt = newOffset; gainCompInt = newGain;
+      #endif
     }
 
     /** Return the current resonance value (clamped by setRes()). */
     inline float getRes() {
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      return 1.0f - __atomic_load_n(&q, __ATOMIC_RELAXED) * (1.0f / 32768.0f);
+      #else
       return 1.0f - q * (1.0f / 32768.0f);
+      #endif
     }
 
   /** Keyboard tracking: 0 disables tracking; +/-1 follows/inverts octaves.
@@ -109,10 +121,14 @@ class SVF {
       // Calculate f and store as 15-bit fixed-point
       float fFloat = 2.0f * sin(3.1415927f * freq_val * SAMPLE_RATE_INV);
       int32_t newFInt = (int32_t)(fFloat * 32768.0f);
-      int32_t coefficientDelta = newFInt - fInt;
+      int32_t coefficientDelta = newFInt - loadCutoffCoefficient();
       if (coefficientDelta > -8 && coefficientDelta < 8) return;
       _freq = freq_val;
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      __atomic_store_n(&fInt, newFInt, __ATOMIC_RELEASE);
+      #else
       fInt = newFInt;
+      #endif
     }
 
     /** Return the cutoff or centre frequency of the filter.*/
@@ -151,10 +167,14 @@ class SVF {
       // Calculate f and store as 15-bit fixed-point
       float fFloat = 2.0f * sin(3.1415927f * cutoff_freq * SAMPLE_RATE_INV);
       int32_t newFInt = (int32_t)(fFloat * 32768.0f);
-      int32_t coefficientDelta = newFInt - fInt;
+      int32_t coefficientDelta = newFInt - loadCutoffCoefficient();
       if (coefficientDelta > -8 && coefficientDelta < 8) return;
       _freq = (int32_t)cutoff_freq;
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      __atomic_store_n(&fInt, newFInt, __ATOMIC_RELEASE);
+      #else
       fInt = newFInt;
+      #endif
     }
 
     /** Alias for setNormalisedCutoff for backwards compatibility */
@@ -173,32 +193,23 @@ class SVF {
      *  Input is an output from an oscillator or other audio element.
      */
     inline
+    #if defined(IRAM_ATTR)
+    __attribute__((always_inline))
+    #endif
     int16_t nextLPF(int32_t input) {
-      input = clip16(input);
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      bool expected = false;
-      if (!_svfLock.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
-        return prevOutput_;
-      }
-      int32_t cached_gainCompInt = __atomic_load_n(&gainCompInt, __ATOMIC_RELAXED);
-      #else
-      int32_t cached_gainCompInt = gainCompInt;
-      #endif
-      calcFilter(input);
-      prevOutput_ = clip16((int32_t)(((int64_t)low * cached_gainCompInt) >> 15));
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      _svfLock.store(false, std::memory_order_release);
-      #endif
-      return prevOutput_;
+      return nextLPFUnlocked(input);
     }
 
-    /** Calculate the next lowpass sample without acquiring the state lock.
+    /** Calculate the next lowpass sample with single-owner state progression.
      * Use only when exactly one audio core owns this filter instance.
      */
+    #if defined(IRAM_ATTR)
+    __attribute__((always_inline))
+    #endif
     inline int16_t nextLPFUnlocked(int32_t input) {
       input = clip16(input);
       calcFilter(input);
-      int32_t cached_gainCompInt = gainCompInt;
+      int32_t cached_gainCompInt = renderGainComp;
       prevOutput_ = clip16((int32_t)(((int64_t)low * cached_gainCompInt) >> 15));
       return prevOutput_;
     }
@@ -217,7 +228,7 @@ class SVF {
      */
     inline
     int16_t currentLPF() {
-      low = low;
+      applyPendingReset();
       return low; 
     }
 
@@ -226,31 +237,16 @@ class SVF {
      */
     inline
     int16_t nextHPF(int32_t input) {
-      input = clip16(input);
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      bool expected = false;
-      if (!_svfLock.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
-        return prevOutput_;
-      }
-      int32_t cached_gainCompInt = __atomic_load_n(&gainCompInt, __ATOMIC_RELAXED);
-      #else
-      int32_t cached_gainCompInt = gainCompInt;
-      #endif
-      calcFilter(input);
-      prevOutput_ = clip16((int32_t)(((int64_t)high * cached_gainCompInt) >> 15));
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      _svfLock.store(false, std::memory_order_release);
-      #endif
-      return prevOutput_;
+      return nextHPFUnlocked(input);
     }
 
-    /** Calculate the next highpass sample without acquiring the state lock.
+    /** Calculate the next highpass sample with single-owner state progression.
      * Use only when exactly one audio core owns this filter instance.
      */
     inline int16_t nextHPFUnlocked(int32_t input) {
       input = clip16(input);
       calcFilter(input);
-      int32_t cached_gainCompInt = gainCompInt;
+      int32_t cached_gainCompInt = renderGainComp;
       prevOutput_ = clip16((int32_t)(((int64_t)high * cached_gainCompInt) >> 15));
       return prevOutput_;
     }
@@ -261,6 +257,7 @@ class SVF {
      */
     inline
     int16_t currentHPF() {
+      applyPendingReset();
       return max(-MAX_16, min(MAX_16, (int)high));
     }
 
@@ -269,31 +266,16 @@ class SVF {
      */
     inline
     int16_t nextBPF(int input) {
-      input = clip16(input);
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      bool expected = false;
-      if (!_svfLock.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
-        return prevOutput_;
-      }
-      int32_t cached_gainCompInt = __atomic_load_n(&gainCompInt, __ATOMIC_RELAXED);
-      #else
-      int32_t cached_gainCompInt = gainCompInt;
-      #endif
-      calcFilter(input);
-      prevOutput_ = clip16((int32_t)(((int64_t)band * cached_gainCompInt) >> 15));
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      _svfLock.store(false, std::memory_order_release);
-      #endif
-      return prevOutput_;
+      return nextBPFUnlocked(input);
     }
 
-    /** Calculate the next bandpass sample without acquiring the state lock.
+    /** Calculate the next bandpass sample with single-owner state progression.
      * Use only when exactly one audio core owns this filter instance.
      */
     inline int16_t nextBPFUnlocked(int32_t input) {
       input = clip16(input);
       calcFilter(input);
-      int32_t cached_gainCompInt = gainCompInt;
+      int32_t cached_gainCompInt = renderGainComp;
       prevOutput_ = clip16((int32_t)(((int64_t)band * cached_gainCompInt) >> 15));
       return prevOutput_;
     }
@@ -304,6 +286,7 @@ class SVF {
      */
     inline
     int16_t currentBPF() {
+      applyPendingReset();
       return max(-MAX_16, min(MAX_16, (int)band));
     }
 
@@ -314,6 +297,7 @@ class SVF {
 
     /** Calculate the next allpass sample with DC blocking. */
     inline int16_t nextAllpass(int32_t input) {
+      applyPendingReset();
       input = clip16(input);
       int32_t output = input + allpassPrevIn - allpassPrevOut;
       allpassPrevIn = input;
@@ -331,16 +315,8 @@ class SVF {
     inline
     int16_t nextFiltMix(int input, float mix) {
       input = clip16(input);
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      bool expected = false;
-      if (!_svfLock.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
-        return prevOutput_;
-      }
-      int32_t cached_gainCompInt = __atomic_load_n(&gainCompInt, __ATOMIC_RELAXED);
-      #else
-      int32_t cached_gainCompInt = gainCompInt;
-      #endif
       calcFilter(input);
+      int32_t cached_gainCompInt = renderGainComp;
 
       // Fast linear crossfade (avoids expensive pow/sqrt calls)
       int32_t lpfAmnt = 0;
@@ -371,9 +347,6 @@ class SVF {
       if (sum > MAX_16) prevOutput_ = MAX_16;
       else if (sum < -MAX_16) prevOutput_ = -MAX_16;
       else prevOutput_ = (int16_t)sum;
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      _svfLock.store(false, std::memory_order_release);
-      #endif
       return prevOutput_;
     }
 
@@ -383,25 +356,42 @@ class SVF {
     inline
     int16_t nextNotch(int32_t input) {
       input = clip16(input);
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      bool expected = false;
-      if (!_svfLock.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
-        return prevOutput_;
-      }
-      int32_t cached_gainCompInt = __atomic_load_n(&gainCompInt, __ATOMIC_RELAXED);
-      #else
-      int32_t cached_gainCompInt = gainCompInt;
-      #endif
       calcFilter(input);
+      int32_t cached_gainCompInt = renderGainComp;
       int32_t notch = high + low;  // Compute on demand
       prevOutput_ = clip16((int32_t)(((int64_t)notch * cached_gainCompInt) >> 15));
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      _svfLock.store(false, std::memory_order_release);
-      #endif
       return prevOutput_;
     }
 
   private:
+    inline void clearState() {
+      low = 0;
+      band = 0;
+      high = 0;
+      allpassPrevIn = 0;
+      allpassPrevOut = 0;
+      dcPrev = 0;
+      dcOut = 0;
+    }
+
+    inline void applyPendingReset() {
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      if (_resetPending.load(std::memory_order_relaxed) &&
+          _resetPending.exchange(false, std::memory_order_acquire)) {
+        clearState();
+        prevOutput_ = 0;
+      }
+      #endif
+    }
+
+    inline int32_t loadCutoffCoefficient() const {
+      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+      return __atomic_load_n(&fInt, __ATOMIC_RELAXED);
+      #else
+      return fInt;
+      #endif
+    }
+
   // Pitch tracking is control-thread state, local to this filter.
   float _trackingBase = 0.0f;
   float _trackingAmount = 0.0f;
@@ -457,9 +447,13 @@ class SVF {
   }
 
     #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-    std::atomic<bool> _svfLock{false};
+    std::atomic<bool> _resetPending{false};
+    std::atomic<uint32_t> _resonanceSequence{0};
+    uint32_t _renderSequence = UINT32_MAX;
+    int32_t renderQ = MAX_16, renderScale = MAX_16, renderOffset = 32768;
     #endif
-    int16_t prevOutput_ = 0;  // Last output for lock-miss fallback
+    int16_t prevOutput_ = 0;
+    int32_t renderGainComp = 32768;
 
     int32_t low = 0, band = 0, high = 0;
     int32_t allpassPrevIn = 0, allpassPrevOut = 0;
@@ -476,20 +470,31 @@ class SVF {
      *  Uses 15-bit fixed-point for frequency and resonance coefficients.
      *  Uses 64-bit intermediates to prevent overflow with larger state limits.
      */
+    #if defined(IRAM_ATTR)
+    __attribute__((always_inline))
+    #endif
     inline void calcFilter(int32_t input) {
-      // Cache coefficients atomically to prevent race conditions with setFreq()/setRes()
-      // This ensures we use a consistent set of coefficients for the entire sample
-      int32_t cached_fInt, cached_q, cached_scale, cached_resOffsetInt;
+      applyPendingReset();
+      const int32_t cached_fInt = loadCutoffCoefficient();
       #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      cached_fInt = __atomic_load_n(&fInt, __ATOMIC_RELAXED);
-      cached_q = __atomic_load_n(&q, __ATOMIC_RELAXED);
-      cached_scale = __atomic_load_n(&scale, __ATOMIC_RELAXED);
-      cached_resOffsetInt = __atomic_load_n(&resOffsetInt, __ATOMIC_RELAXED);
+      const uint32_t before = _resonanceSequence.load(std::memory_order_relaxed);
+      if (before != _renderSequence && !(before & 1U) &&
+          before == _resonanceSequence.load(std::memory_order_acquire)) {
+        const int32_t nextQ = __atomic_load_n(&q, __ATOMIC_RELAXED);
+        const int32_t nextScale = __atomic_load_n(&scale, __ATOMIC_RELAXED);
+        const int32_t nextOffset = __atomic_load_n(&resOffsetInt, __ATOMIC_RELAXED);
+        const int32_t nextGain = __atomic_load_n(&gainCompInt, __ATOMIC_RELAXED);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (before == _resonanceSequence.load(std::memory_order_acquire)) {
+          renderQ = nextQ; renderScale = nextScale; renderOffset = nextOffset;
+          renderGainComp = nextGain;
+          _renderSequence = before;
+        }
+      }
+      const int32_t cached_q = renderQ, cached_scale = renderScale, cached_resOffsetInt = renderOffset;
       #else
-      cached_fInt = fInt;
-      cached_q = q;
-      cached_scale = scale;
-      cached_resOffsetInt = resOffsetInt;
+      const int32_t cached_q = q, cached_scale = scale, cached_resOffsetInt = resOffsetInt;
+      renderGainComp = gainCompInt;
       #endif
 
       // Apply resonance offset (15-bit fixed-point multiply)
