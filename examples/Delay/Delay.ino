@@ -9,7 +9,7 @@ Osc osc1;
 Env ampEnv1;
 unsigned long noteDelta = 1000;
 
-unsigned long msNow, noteTime, envTime, delTime;
+unsigned long msNow, noteTime, delTime;
 int scale [] = {0, 2, 4, 5, 7, 9, 0, 0, 0, 0, 0};
 
 void setup() {
@@ -41,11 +41,6 @@ void loop() {
     delay1.setFiltered(random(5));
     delay1.setTime(random(350) + 100);
     ampEnv1.start();
-  }
-
-  if (msNow > envTime) {
-    envTime = msNow + 4;
-    ampEnv1.next();
   }
 }
 
