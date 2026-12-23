@@ -19,6 +19,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#if defined(ESP32) || defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+#endif
 
 // One control producer, one audio consumer. Caller owns storage for capacity
 // payloads of payloadSize bytes for the entire queue lifetime. Payloads must be
@@ -93,49 +96,29 @@ private:
 // IS_CAPABLE() groups platforms with sufficient CPU/memory for complex DSP (filters, reverb, etc.)
 #define IS_CAPABLE() (IS_ESP32() || IS_RP2040() || IS_TEENSY4())
 
-/* Thread-safety helpers for explicitly enabled dual-core ESP32 rendering.
-* ESP32 defaults to one dedicated audio task. After setIsDualCore(true),
-* audioUpdate() runs on BOTH cores simultaneously and shared state modified in
-* audioUpdate() needs protection or explicit voice partitioning.
-* Only necessary when sample accurate triggering of a new audio event (note) 
-* is required from within audioUpdate.
+/* Thread-safety helpers for sharing control data on multicore targets.
+* Each stateful DSP instance has one audio renderer. With setIsDualCore(true),
+* partition independent voices using audioPartitionOffset() and
+* audioPartitionStride(). Run common effects in the audio post-process callback.
+* Publish parameter changes from the control loop, and evaluate oscillators,
+* filters and envelopes only in the audio renderer.
 *
-* Use M16_ATOMIC_GUARD for non-blocking protection of critical sections:
+* Use M16_ATOMIC_GUARD for non-blocking access to shared event or control data.
+* The losing core skips the guarded code. A guard alone does not establish
+* exactly-once processing for a shared sequencer or audio sample.
 *
-*   #include <atomic>
-*   std::atomic<bool> myLock{false};
-*
-* Pseudo-structure:
-*  void audioUpdate() {
-*     // Unguarded: Both cores do DSP
-*     int32_t mix = computeAllVoices();
-*
-*    // Guarded: Only one core advances sequencer
-*     M16_ATOMIC_GUARD(seqLock, {
-*        sharedCounter++;
-*        triggerNextGrain();
-*     });
-*
-*     // Unguarded: Both cores write samples
-*     audioBlockWrite(mix, mix);
-* }
-*
-* Note: The losing core SKIPS the guarded code (doesn't wait). Use this for
-* operations that should only happen once per audio frame, like triggering
-* grains or advancing sequencer positions.
-*
-* Pattern for event-driven actions (e.g., triggering a new grain when playback ends):
-* The "handled" flag lets you take action OUTSIDE the lock only on the core that won.
+* Pattern for event-driven actions: consume the pending event under the guard,
+* then perform its follow-up work outside the guarded section.
 *
 *   bool handled = false;
 *   M16_ATOMIC_GUARD(myLock, {
-*       if (someCondition) {
-*           doOncePerEvent();
+*       if (eventPending) {
+*           eventPending = false;
 *           handled = true;
 *       }
 *   });
 *   if (handled) {
-*       // Only runs on the winning core
+*       // Runs for the consumer of this event
 *       doFollowUpWork();
 *   }
 *   // Code here runs on BOTH cores
@@ -143,8 +126,7 @@ private:
 * Common pitfalls:
 * - 64-bit variables (like phase accumulators) require their own spinlock for
 *   atomic read/write on 32-bit processors. See Samp.h for an example.
-* - Variables accessed by both cores should be declared 'volatile' to ensure
-*   visibility of changes across cores.
+* - Publish data shared between cores with atomics or explicit synchronization.
 * - Non-ISR-safe functions (rand(), Serial.print()) should not be called in
 *   audioUpdate(). Use audioRand() and buffer debug output for later.
 */
@@ -210,8 +192,8 @@ bool isDualCore = true;
 // generators (e.g. Env) read it via audioFrameCount() so their slopes are smooth
 // at audio rate and correctly timed whether advanced at control rate (loop()) or
 // per sample (audioUpdate()). Wraps after ~27 h at 44.1 kHz; consumers must use
-// unsigned deltas. On dual-core external I2S both cores advance the shared atomic
-// for alternate frames, so the combined rate equals the output frame rate.
+// unsigned deltas. The external-I2S block finaliser has one clock writer.
+// Legacy alternate-frame producers use the shared atomic increment.
 #if IS_RP2040()
 #include "pico/multicore.h"
 std::atomic<uint32_t> _m16AudioFrameCount{0};
@@ -244,7 +226,14 @@ inline void m16EndRenderFrameContext() {
 }
 #elif defined(ESP32) || defined(ESP_PLATFORM)
 std::atomic<uint32_t> _m16AudioFrameCount{0};
-inline uint32_t audioFrameCount() { return _m16AudioFrameCount.load(std::memory_order_relaxed); }
+// Core 1 renders its own logical frame while producing an odd-voice
+// partition. The flag and frame are accessed only on that core.
+static bool _m16Core1RenderActive = false;
+static uint32_t _m16Core1RenderFrame = 0;
+inline uint32_t audioFrameCount() {
+  if (xPortGetCoreID() == 1 && _m16Core1RenderActive) return _m16Core1RenderFrame;
+  return _m16AudioFrameCount.load(std::memory_order_relaxed);
+}
 inline void m16AdvanceAudioFrame() { _m16AudioFrameCount.fetch_add(1, std::memory_order_relaxed); }
 #else
 volatile uint32_t _m16AudioFrameCount = 0;
@@ -520,6 +509,64 @@ inline int16_t* psramAllocInt16(size_t count, const char* description = nullptr)
   return (int16_t*)psramAllocSafe(count * sizeof(int16_t), description);
 }
 
+// Small, frequently used DSP buffers can benefit from internal data RAM.
+// Keep a modest shared preference budget and leave room for audio tasks,
+// controls and the sketch's own allocations. Explicit PSRAM APIs above
+// retain their external-memory semantics.
+#if IS_ESP32()
+namespace M16MemoryDetail {
+  static constexpr size_t maxInternalBufferBytes = 8 * 1024;
+  static constexpr size_t automaticInternalBudgetBytes = 16 * 1024;
+  static constexpr size_t internalHeapReserveBytes = 96 * 1024;
+  static constexpr size_t contiguousReserveBytes = 16 * 1024;
+
+  inline bool canPreferInternal(size_t bytes, size_t freeBytes,
+                                size_t largestBlock, size_t initialFreeBytes) {
+    if (bytes == 0 || bytes > maxInternalBufferBytes) return false;
+    const size_t budgetFloor = initialFreeBytes > automaticInternalBudgetBytes
+        ? initialFreeBytes - automaticInternalBudgetBytes : 0;
+    const size_t floor = budgetFloor > internalHeapReserveBytes
+        ? budgetFloor : internalHeapReserveBytes;
+    return freeBytes >= floor && bytes <= freeBytes - floor &&
+           largestBlock >= contiguousReserveBytes && bytes <= largestBlock - contiguousReserveBytes;
+  }
+
+  // Allocation is a setup/control operation. Competing allocations fall
+  // through to PSRAM rather than waiting for a heap preference decision.
+  inline void* trySmallInternal(size_t bytes) {
+    if (bytes == 0 || bytes > maxInternalBufferBytes) return nullptr;
+    static std::atomic<bool> choosingInternal{false};
+    static size_t initialFreeBytes = 0;
+    bool expected = false;
+    if (!choosingInternal.compare_exchange_strong(expected, true,
+          std::memory_order_acquire, std::memory_order_relaxed)) return nullptr;
+
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const size_t freeBytes = heap_caps_get_free_size(caps);
+    if (initialFreeBytes == 0) initialFreeBytes = freeBytes;
+    void* storage = nullptr;
+    if (canPreferInternal(bytes, freeBytes,
+          heap_caps_get_largest_free_block(caps), initialFreeBytes)) {
+      storage = heap_caps_calloc(bytes, 1, caps);
+    }
+    choosingInternal.store(false, std::memory_order_release);
+    return storage;
+  }
+
+  // Both successful paths are zero-initialized and deallocated with free().
+  // Callers retain their existing ordinary-heap fallback when PSRAM is absent.
+  inline void* allocateDspBuffer(size_t bytes, const char* description = nullptr) {
+    void* storage = trySmallInternal(bytes);
+    return storage ? storage : psramAllocSafe(bytes, description);
+  }
+
+  inline int16_t* allocateDspInt16(size_t count, const char* description = nullptr) {
+    if (count > SIZE_MAX / sizeof(int16_t)) return nullptr;
+    return static_cast<int16_t*>(allocateDspBuffer(count * sizeof(int16_t), description));
+  }
+}
+#endif
+
 // Forward declaration — clip16 is defined at global scope after the platform blocks.
 // Needed so platform-specific functions (e.g. audioBlockWrite) can call it.
 int32_t clip16(int input);
@@ -767,11 +814,15 @@ inline bool audioEffectsTaskIsActive() {
     return _audioEffectsDmaWriteErrors.load(std::memory_order_relaxed);
   }
 
+  static void prepareCore1RenderFrame();
+
   void audioCallback(void* param) {
       while (!_audioTasksRunning) {
           vTaskDelay(1);
       }
+      const int core = xPortGetCoreID();
       for (;;) {
+          if (core == 1) prepareCore1RenderFrame();
           audioUpdate();
           // No yield() here — i2s_channel_write() and dac_continuous_write()
           // block on FreeRTOS semaphores when DMA is full, naturally yielding
@@ -984,6 +1035,8 @@ inline bool audioEffectsTaskIsActive() {
   static uint16_t _audioConsecutiveFastDmaWrites = 0;
   static uint16_t _audioConsecutiveUnpacedProducerBlocks = 0;
   static TickType_t _audioEffectsLastIdleYieldTick = 0;
+  static TickType_t _audioDmaLastIdleYieldTick = 0;
+  static TickType_t _audioPartitionLastIdleYieldTick = 0;
   static bool _audioProducerBlockWasPaced = false;
 
   // The global post-process hook runs here on Core 0 after both ESP32 voice
@@ -1183,6 +1236,46 @@ inline bool audioEffectsTaskIsActive() {
     return xPortGetCoreID() == 0;
   }
 
+  static uint32_t _blockClockOrigin = 0;
+
+  static void prepareCore1RenderFrame() {
+    if (!_blockSplitActive) return;
+    uint32_t sequence = _blockSequence[1];
+    int slot = sequence & 1;
+    int pos = _blockPos[1];
+    if (pos == 0 && sequence >= 2) {
+      _audioProducerBlockWasPaced = false;
+      uint32_t expectedConsumed = sequence - 1;
+      uint32_t consumed = _blockConsumedSequence[slot].load(std::memory_order_acquire);
+      bool producerWasPaced = false;
+      // Wrap-safe monotonic comparison: wait only while Core 0 is behind.
+      // Requiring equality deadlocks if repeated timeout recovery lets Core 0
+      // pass this generation before Core 1 observes it.
+      while ((int32_t)(consumed - expectedConsumed) < 0) {
+        producerWasPaced = true;
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        consumed = _blockConsumedSequence[slot].load(std::memory_order_acquire);
+      }
+      if (consumed != expectedConsumed) {
+        // Core 0 has already discarded one or more missing partitions and
+        // released this slot for a newer generation. Skip the obsolete DSP
+        // work instead of trying to render every lost block. consumed+1 is
+        // the next generation that legitimately owns this same slot.
+        sequence = consumed + 1;
+        _blockSequence[1] = sequence;
+        slot = sequence & 1;
+        _audioBlockLateProducerRecoveries++;
+        producerWasPaced = true;
+      }
+      if (producerWasPaced) {
+        _audioProducerBlockWasPaced = true;
+        _audioConsecutiveUnpacedProducerBlocks = 0;
+      }
+    }
+    _m16Core1RenderFrame = _blockClockOrigin + sequence * M16_BLOCK_SIZE + pos;
+    _m16Core1RenderActive = true;
+  }
+
   // Block-based audio write.
   // Accumulates samples into a per-core partial buffer of M16_BLOCK_SIZE entries.
   // This creates "breathing room" for the OS and prevents watchdog resets.
@@ -1207,47 +1300,14 @@ inline bool audioEffectsTaskIsActive() {
       }
     #endif
 
-    int coreId = xPortGetCoreID();
-    
     // Safety: if we are in dual-core block-split mode but running on Core 1,
     // we use the existing partition sync logic.
-    if (_blockSplitActive && coreId == 1) {
+    if (_blockSplitActive && xPortGetCoreID() == 1) {
+      _m16Core1RenderActive = false;
       uint32_t sequence = _blockSequence[1];
       int slot = sequence & 1;
       int pos = _blockPos[1];
-      // Claim the reusable slot once, at the start of a block. Checking on
-      // every sample made a producer that had been lapped repeatedly account
-      // the same recovery and continue rendering obsolete blocks at maximum
-      // task priority.
-      if (pos == 0 && sequence >= 2) {
-        _audioProducerBlockWasPaced = false;
-        uint32_t expectedConsumed = sequence - 1;
-        uint32_t consumed = _blockConsumedSequence[slot].load(std::memory_order_acquire);
-        bool producerWasPaced = false;
-        // Wrap-safe monotonic comparison: wait only while Core 0 is behind.
-        // Requiring equality deadlocks if repeated timeout recovery lets Core 0
-        // pass this generation before Core 1 observes it.
-        while ((int32_t)(consumed - expectedConsumed) < 0) {
-          producerWasPaced = true;
-          ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-          consumed = _blockConsumedSequence[slot].load(std::memory_order_acquire);
-        }
-        if (consumed != expectedConsumed) {
-          // Core 0 has already discarded one or more missing partitions and
-          // released this slot for a newer generation. Skip the obsolete DSP
-          // work instead of trying to render every lost block. consumed+1 is
-          // the next generation that legitimately owns this same slot.
-          sequence = consumed + 1;
-          _blockSequence[1] = sequence;
-          slot = sequence & 1;
-          _audioBlockLateProducerRecoveries++;
-          producerWasPaced = true;
-        }
-        if (producerWasPaced) {
-          _audioProducerBlockWasPaced = true;
-          _audioConsecutiveUnpacedProducerBlocks = 0;
-        }
-      }
+      // Slot was claimed before this sample was rendered.
       _blockPartialL[slot][1][pos] = leftSample;
       _blockPartialR[slot][1][pos] = rightSample;
       _blockPartialSidechain[slot][1][pos] = sidechainSample;
@@ -1263,8 +1323,13 @@ inline bool audioEffectsTaskIsActive() {
           if (++_audioConsecutiveUnpacedProducerBlocks >=
               M16_PRODUCER_UNPACED_YIELD_BLOCKS) {
             _audioConsecutiveUnpacedProducerBlocks = 0;
-            _audioProducerStarvationYields++;
-            vTaskDelay(1);
+            const TickType_t now = xTaskGetTickCount();
+            const TickType_t interval = max((TickType_t)1, pdMS_TO_TICKS(500));
+            if ((TickType_t)(now - _audioPartitionLastIdleYieldTick) >= interval) {
+              _audioPartitionLastIdleYieldTick = now;
+              _audioProducerStarvationYields++;
+              vTaskDelay(1);
+            }
           }
         }
       #endif
@@ -1276,7 +1341,10 @@ inline bool audioEffectsTaskIsActive() {
     // NOT advance the clock — it produces the same frames Core 0 finalises, so
     // counting it too would double the rate. audioBlockWrite never falls through
     // to i2s_write_samples on ESP32, so the two advance sites never overlap.
-    m16AdvanceAudioFrame();
+    // Only this producer advances the external-I2S block clock. Atomic
+    // load/store keeps readers on Core 1 coherent without a per-frame CAS.
+    _m16AudioFrameCount.store(_m16AudioFrameCount.load(std::memory_order_relaxed) + 1,
+                              std::memory_order_relaxed);
     uint32_t sequence = _blockSequence[0];
     int slot = sequence & 1;
     int pos = _blockPos[0];
@@ -1429,8 +1497,15 @@ inline bool audioEffectsTaskIsActive() {
         }
         if (_audioConsecutiveFastDmaWrites >= M16_DMA_FAST_WRITE_YIELD_BLOCKS) {
           _audioConsecutiveFastDmaWrites = 0;
-          _audioDmaStarvationYields++;
-          yieldForIdle = true;
+          // A sustained unpaced writer already risks underruns. Allow
+          // the watchdog to run without imposing a tick every few blocks.
+          const TickType_t now = xTaskGetTickCount();
+          const TickType_t interval = max((TickType_t)1, pdMS_TO_TICKS(500));
+          if ((TickType_t)(now - _audioDmaLastIdleYieldTick) >= interval) {
+            _audioDmaLastIdleYieldTick = now;
+            _audioDmaStarvationYields++;
+            yieldForIdle = true;
+          }
         }
       } else {
         _audioConsecutiveFastDmaWrites = 0;
@@ -1503,20 +1578,44 @@ inline bool audioEffectsTaskIsActive() {
       // External I2S DAC initialization.
       // Only allocate RX channel when an input pin is actually wired (-1 means no input).
       bool useRx = (i2sPinsOut[3] != -1);
-      i2s_new_channel(&chan_cfg, &tx_handle, useRx ? &rx_handle : NULL);
-      i2s_channel_init_std_mode(tx_handle, &std_cfg);
-      if (useRx) {
-        i2s_channel_init_std_mode(rx_handle, &std_cfg);
-        i2s_channel_enable(rx_handle);
-      }
-      i2s_channel_enable(tx_handle);
-
       _audioTasksRunning = false;
+      bool rxEnabled = false;
+      esp_err_t i2sResult = i2s_new_channel(
+          &chan_cfg, &tx_handle, useRx ? &rx_handle : NULL);
+      const char* i2sStage = "channel allocation";
+      if (i2sResult == ESP_OK) {
+        i2sStage = "TX configuration";
+        i2sResult = i2s_channel_init_std_mode(tx_handle, &std_cfg);
+      }
+      if (i2sResult == ESP_OK && useRx) {
+        i2sStage = "RX configuration";
+        i2sResult = i2s_channel_init_std_mode(rx_handle, &std_cfg);
+        if (i2sResult == ESP_OK) {
+          i2sStage = "RX enable";
+          i2sResult = i2s_channel_enable(rx_handle);
+          rxEnabled = i2sResult == ESP_OK;
+        }
+      }
+      if (i2sResult == ESP_OK) {
+        i2sStage = "TX enable";
+        i2sResult = i2s_channel_enable(tx_handle);
+      }
+      if (i2sResult != ESP_OK) {
+        Serial.printf("M16 ERROR: I2S %s failed: %s (free heap=%u, largest DMA block=%u)\n",
+            i2sStage, esp_err_to_name(i2sResult), (unsigned)ESP.getFreeHeap(),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+        if (rxEnabled) i2s_channel_disable(rx_handle);
+        if (rx_handle) { i2s_del_channel(rx_handle); rx_handle = NULL; }
+        if (tx_handle) { i2s_del_channel(tx_handle); tx_handle = NULL; }
+        return;
+      }
+
       _blockSplitActive  = false;
       _blockPos[0] = 0;
       _blockPos[1] = 0;
       _blockSequence[0] = 0;
       _blockSequence[1] = 0;
+      _blockClockOrigin = _m16AudioFrameCount.load(std::memory_order_relaxed);
       _blockReadySequence[0].store(0, std::memory_order_relaxed);
       _blockReadySequence[1].store(0, std::memory_order_relaxed);
       _blockConsumedSequence[0].store(0, std::memory_order_relaxed);
@@ -1526,6 +1625,8 @@ inline bool audioEffectsTaskIsActive() {
       _audioConsecutiveFastDmaWrites = 0;
       _audioConsecutiveUnpacedProducerBlocks = 0;
       _audioEffectsLastIdleYieldTick = xTaskGetTickCount();
+      _audioDmaLastIdleYieldTick = _audioEffectsLastIdleYieldTick;
+      _audioPartitionLastIdleYieldTick = _audioEffectsLastIdleYieldTick;
       _audioProducerBlockWasPaced = false;
 
       audioCallback1Handle = NULL;
