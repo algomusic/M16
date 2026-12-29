@@ -48,7 +48,7 @@ class All {
       // y[n] = (-g * x[n]) + x[n - d] + (g * y[n - d]) // g = gain, d = delay, x = input, y = output
       // set up first time called
       if (!allpassInitiated) {
-        initAllpass();
+        createBuffers();
       }
 
       if (!inputBuffer || !outputBuffer) return 0;
@@ -64,21 +64,7 @@ class All {
       int32_t delX = inputBuffer[bufferReadIndex];
       int32_t delY = outputBuffer[bufferReadIndex];
 
-      // Calculate output: y[n] = -g*x[n] + x[n-d] + g*y[n-d]
-      // With rounding (+512) to reduce quantization noise
-      const int16_t feedback = feedbackLevel;
-      int32_t output = ((-feedback * input + 512) >> 10)
-                     + delX
-                     + ((feedback * delY + 512) >> 10);
-      output = clip16(output);
-
-      // Store the output in the output buffer
-      outputBuffer[bufferWriteIndex] = (int16_t)output;
-
-      // Increment write index using bitwise AND for fast wrap
-      bufferWriteIndex = (bufferWriteIndex + 1) & bufferMask;
-
-      return (int16_t)output;
+      return finishSample(input, delX, delY, feedbackLevel);
     }
 
     /** Allocate the delay storage before audio starts for nextPrepared().
@@ -110,12 +96,8 @@ class All {
       const uint16_t readIndex = (bufferWriteIndex - distance) & bufferMask;
       const int32_t delX = validHistory >= distance ? inputBuffer[readIndex] : 0;
       const int32_t delY = validHistory >= distance ? outputBuffer[readIndex] : 0;
-      const int16_t output = clip16(((-feedbackQ10 * input + 512) >> 10) + delX +
-                                   ((feedbackQ10 * delY + 512) >> 10));
       inputBuffer[bufferWriteIndex] = input;
-      outputBuffer[bufferWriteIndex] = output;
-      bufferWriteIndex = (bufferWriteIndex + 1) & bufferMask;
-      return output;
+      return finishSample(input, delX, delY, feedbackQ10);
     }
 
     /** Set the feedback level of the allpass filter.
@@ -231,6 +213,15 @@ class All {
 
   private:
 
+    // Both paths round the two feedback products separately.
+    inline int16_t finishSample(int32_t input, int32_t delX, int32_t delY, int16_t gain) {
+      const int16_t output = clip16(((-gain * input + 512) >> 10) + delX +
+                                    ((gain * delY + 512) >> 10));
+      outputBuffer[bufferWriteIndex] = output;
+      bufferWriteIndex = (bufferWriteIndex + 1) & bufferMask;
+      return output;
+    }
+
     bool allpassInitiated = false;
     int16_t allpassSize = 100; // in ms
     uint16_t bufferSize_samples = 0;
@@ -246,24 +237,10 @@ class All {
     int16_t* outputBuffer = nullptr;
     uint16_t bufferWriteIndex = 0;
     uint16_t bufferReadIndex = 0;
-    bool useHeapAllocation = false;
-
     void releaseBuffers() {
-      #if IS_ESP32()
-        if (useHeapAllocation) {
-          if (inputBuffer) free(inputBuffer);
-          if (outputBuffer) free(outputBuffer);
-        } else {
-          delete[] inputBuffer;
-          delete[] outputBuffer;
-        }
-      #else
-        delete[] inputBuffer;
-        delete[] outputBuffer;
-      #endif
-      inputBuffer = nullptr;
-      outputBuffer = nullptr;
-      useHeapAllocation = false;
+      free(inputBuffer);
+      free(outputBuffer);
+      inputBuffer = outputBuffer = nullptr;
     }
 
     // Second-order allpass state
@@ -287,38 +264,24 @@ class All {
 
     /** Create both buffers with power-of-2 size */
     void createBuffers() {
+      // Attempt allocation once, including when called during setup.
+      allpassInitiated = true;
       // Free existing buffers
       releaseBuffers();
 
       // Calculate required size and round up to power of 2
-      uint16_t requiredSize = (uint16_t)(allpassSize * 0.001f * SAMPLE_RATE);
+      // A larger power of two would wrap the 16-bit buffer length to zero.
+      const float samples = allpassSize * 0.001f * SAMPLE_RATE;
+      const uint16_t requiredSize = samples >= 32768.0f ? 32768 : (uint16_t)samples;
       bufferSize_samples = 1;
       while (bufferSize_samples < requiredSize) {
         bufferSize_samples <<= 1;
       }
       bufferMask = bufferSize_samples - 1;
 
-      // Allocate buffers
-      #if IS_ESP32()
-        inputBuffer = M16MemoryDetail::allocateDspInt16(bufferSize_samples);
-        outputBuffer = M16MemoryDetail::allocateDspInt16(bufferSize_samples);
-        if (!inputBuffer || !outputBuffer) {
-          free(inputBuffer);
-          free(outputBuffer);
-          inputBuffer = outputBuffer = nullptr;
-        } else {
-          useHeapAllocation = true;
-        }
-        if (!inputBuffer) {
-          inputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
-        }
-        if (!outputBuffer) {
-          outputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
-        }
-      #else
-        inputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
-        outputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
-      #endif
+      inputBuffer = M16MemoryDetail::allocateEffectSamples(bufferSize_samples);
+      if (inputBuffer)
+        outputBuffer = M16MemoryDetail::allocateEffectSamples(bufferSize_samples);
 
       if (!inputBuffer || !outputBuffer) {
         Serial.println("ERROR: Allpass buffer allocation failed!");
@@ -333,11 +296,6 @@ class All {
       updateReadIndex();
     }
 
-    /** Initialize the allpass filter */
-    void initAllpass() {
-      createBuffers();
-      allpassInitiated = true;
-    }
 };
 
 #endif /* ALL_H_ */
