@@ -209,9 +209,7 @@ class SVF {
     inline int16_t nextLPFUnlocked(int32_t input) {
       input = clip16(input);
       calcFilter(input);
-      int32_t cached_gainCompInt = renderGainComp;
-      prevOutput_ = clip16((int32_t)(((int64_t)low * cached_gainCompInt) >> 15));
-      return prevOutput_;
+      return filterOutput(low);
     }
 
     /** Calculate the next Lowpass filter sample, given an input signal.
@@ -246,9 +244,7 @@ class SVF {
     inline int16_t nextHPFUnlocked(int32_t input) {
       input = clip16(input);
       calcFilter(input);
-      int32_t cached_gainCompInt = renderGainComp;
-      prevOutput_ = clip16((int32_t)(((int64_t)high * cached_gainCompInt) >> 15));
-      return prevOutput_;
+      return filterOutput(high);
     }
 
     /** Retrieve the current Highpass filter sample.
@@ -275,9 +271,7 @@ class SVF {
     inline int16_t nextBPFUnlocked(int32_t input) {
       input = clip16(input);
       calcFilter(input);
-      int32_t cached_gainCompInt = renderGainComp;
-      prevOutput_ = clip16((int32_t)(((int64_t)band * cached_gainCompInt) >> 15));
-      return prevOutput_;
+      return filterOutput(band);
     }
 
     /** Retrieve the current Bandpass filter sample.
@@ -316,34 +310,15 @@ class SVF {
     int16_t nextFiltMix(int input, float mix) {
       input = clip16(input);
       calcFilter(input);
-      int32_t cached_gainCompInt = renderGainComp;
+      int32_t mixed;
+      if (mix == 0.0f) mixed = low;
+      else if (mix == 0.5f) mixed = band;
+      else if (mix == 1.0f) mixed = high;
+      else if (mix < 0.5f) mixed = blendBands(low, band, mix * 2.0f);
+      else mixed = blendBands(band, high, (mix - 0.5f) * 2.0f);
 
-      // Fast linear crossfade (avoids expensive pow/sqrt calls)
-      int32_t lpfAmnt = 0;
-      int32_t bpfAmnt = 0;
-      int32_t hpfAmnt = 0;
-
-      if (mix == 0.0f) {
-          lpfAmnt = low;
-      } else if (mix == 0.5f) {
-          bpfAmnt = band;
-      } else if (mix == 1.0f) {
-          hpfAmnt = high;
-      } else if (mix < 0.5f) {
-          // LPF to BPF transition
-          float lpfMix = 1.0f - mix * 2.0f;
-          float bpfMix = mix * 2.0f;
-          lpfAmnt = (int32_t)(low * lpfMix);
-          bpfAmnt = (int32_t)(band * bpfMix);
-      } else {
-          // BPF to HPF transition
-          float bpfMix = 1.0f - (mix - 0.5f) * 2.0f;
-          float hpfMix = (mix - 0.5f) * 2.0f;
-          bpfAmnt = (int32_t)(band * bpfMix);
-          hpfAmnt = (int32_t)(high * hpfMix);
-      }
-
-      int32_t sum = (int32_t)(((int64_t)(lpfAmnt + bpfAmnt + hpfAmnt) * cached_gainCompInt) >> 15);
+      // Mixed output historically clips symmetrically at +/-32767.
+      const int32_t sum = compensated(mixed);
       if (sum > MAX_16) prevOutput_ = MAX_16;
       else if (sum < -MAX_16) prevOutput_ = -MAX_16;
       else prevOutput_ = (int16_t)sum;
@@ -357,13 +332,24 @@ class SVF {
     int16_t nextNotch(int32_t input) {
       input = clip16(input);
       calcFilter(input);
-      int32_t cached_gainCompInt = renderGainComp;
-      int32_t notch = high + low;  // Compute on demand
-      prevOutput_ = clip16((int32_t)(((int64_t)notch * cached_gainCompInt) >> 15));
-      return prevOutput_;
+      return filterOutput(high + low);
     }
 
   private:
+    static inline int32_t blendBands(int32_t a, int32_t b, float amount) {
+      // Preserve truncation of each contribution before addition.
+      return (int32_t)(a * (1.0f - amount)) + (int32_t)(b * amount);
+    }
+
+    inline int32_t compensated(int32_t sample) const {
+      return (int32_t)(((int64_t)sample * renderGainComp) >> 15);
+    }
+
+    inline int16_t filterOutput(int32_t sample) {
+      prevOutput_ = clip16(compensated(sample));
+      return prevOutput_;
+    }
+
     inline void clearState() {
       low = 0;
       band = 0;
