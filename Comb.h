@@ -45,7 +45,7 @@ class Comb {
       // y[n] = a * x[n] + b * x[d-D] + c * y[n-D] // D = delay, a = input gain, b = feedforward gain , c = feedback gain
       // set up first time called
       if (!combInitiated) {
-        initComb();
+        createBuffers();
       }
 
       if (!inputBuffer || !outputBuffer) return 0;
@@ -171,23 +171,10 @@ class Comb {
     int16_t* outputBuffer = nullptr;
     uint16_t bufferWriteIndex = 0;
     uint16_t bufferReadIndex = 0;
-    bool useHeapAllocation = false;
-
     void releaseBuffers() {
-      #if IS_ESP32()
-        if (useHeapAllocation) {
-          free(inputBuffer);
-          free(outputBuffer);
-        } else {
-          delete[] inputBuffer;
-          delete[] outputBuffer;
-        }
-      #else
-        delete[] inputBuffer;
-        delete[] outputBuffer;
-      #endif
+      free(inputBuffer);
+      free(outputBuffer);
       inputBuffer = outputBuffer = nullptr;
-      useHeapAllocation = false;
     }
 
     /** Update read index based on current write index and delay */
@@ -203,38 +190,22 @@ class Comb {
 
     /** Create both buffers with power-of-2 size */
     void createBuffers() {
-      // Free existing buffers
+      combInitiated = true;
       releaseBuffers();
 
       // Calculate required size and round up to power of 2
-      uint16_t requiredSize = (uint16_t)(combSize * 0.001f * SAMPLE_RATE);
+      // Avoid wrapping a 16-bit power-of-two length back to zero.
+      const float samples = combSize * 0.001f * SAMPLE_RATE;
+      const uint16_t requiredSize = samples >= 32768.0f ? 32768 : (uint16_t)samples;
       bufferSize_samples = 1;
       while (bufferSize_samples < requiredSize) {
         bufferSize_samples <<= 1;
       }
       bufferMask = bufferSize_samples - 1;
 
-      // Allocate buffers
-      #if IS_ESP32()
-        inputBuffer = M16MemoryDetail::allocateDspInt16(bufferSize_samples);
-        outputBuffer = M16MemoryDetail::allocateDspInt16(bufferSize_samples);
-        if (!inputBuffer || !outputBuffer) {
-          free(inputBuffer);
-          free(outputBuffer);
-          inputBuffer = outputBuffer = nullptr;
-        } else {
-          useHeapAllocation = true;
-        }
-        if (!inputBuffer) {
-          inputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
-        }
-        if (!outputBuffer) {
-          outputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
-        }
-      #else
-        inputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
-        outputBuffer = new(std::nothrow) int16_t[bufferSize_samples]();
-      #endif
+      inputBuffer = M16MemoryDetail::allocateEffectSamples(bufferSize_samples);
+      if (inputBuffer)
+        outputBuffer = M16MemoryDetail::allocateEffectSamples(bufferSize_samples);
 
       if (!inputBuffer || !outputBuffer) {
         Serial.println("ERROR: Comb buffer allocation failed!");
@@ -249,11 +220,6 @@ class Comb {
       updateReadIndex();
     }
 
-    /** Initialize the comb filter */
-    void initComb() {
-      createBuffers();
-      combInitiated = true;
-    }
 };
 
 #endif /* COMB_H_ */
