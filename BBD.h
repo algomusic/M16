@@ -21,9 +21,9 @@
 #ifndef BBD_H_
 #define BBD_H_
 
-class BBD {
+#include <stdint.h>
 
-public:
+class BBD {
 
 private:
   static const uint16_t BUFFER_SIZE = 4096;
@@ -54,6 +54,8 @@ private:
   int16_t delayMix = 1024;
   uint32_t delayMixGains = 1024UL << 16;
   #endif
+  int32_t dryGainQ16 = 0;
+  int32_t wetGainQ16 = 65536; // Audio owner, unity at startup.
   int16_t feedbackLevel = 512;
   #if IS_ESP32() || IS_RP2040()
   std::atomic<int16_t> _targetFeedbackLevel{512};
@@ -83,17 +85,18 @@ private:
   // Base delay at scanRate 1.0: 4096 / 44100 * 1000 = 92.88ms
   static constexpr float BASE_DELAY_MS = (float)BUFFER_SIZE / 44100.0f * 1000.0f;
 
-  /** Soft-knee compression for feedback-loop sums, matching Del.h. */
-  inline int16_t softSaturate(int32_t x) {
-    const int32_t knee = 24576; // 75% of positive full scale
+  // Both delays sum a bounded send and feedback sample. Leave the lower
+  // 75% untouched and compress peaks towards the 16-bit limit.
+  static inline int16_t softClipFeedbackSum(int32_t sample) {
+    const int32_t knee = 24576;
     const int32_t range = 8192;
-    const int32_t magnitude = x < 0 ? -x : x;
-    if (magnitude <= knee) return (int16_t)x;
+    const int32_t magnitude = sample < 0 ? -sample : sample;
+    if (magnitude <= knee) return (int16_t)sample;
 
     const int32_t overKnee = magnitude - knee;
     const int32_t compressed = knee +
         (overKnee * range) / (overKnee + range);
-    return (int16_t)(x < 0 ? -compressed : compressed);
+    return (int16_t)(sample < 0 ? -compressed : compressed);
   }
 
 public:
@@ -220,6 +223,19 @@ public:
     delayMixGains = ((uint32_t)wetGain << 16) | boundedDryGain;
   }
 
+  /** Cosine/sine panning, with 0.707 gain on each path at the midpoint. */
+  void setDelayMixEqualPower(float mix) {
+    const float position = fmaxf(0.0f, fminf(1.0f, mix));
+    const float angle = position * 1.57079632679f;
+    const uint32_t dry = (uint32_t)(cosf(angle) * 1024.0f + 0.5f);
+    const uint32_t wet = (uint32_t)(sinf(angle) * 1024.0f + 0.5f);
+    delayMix = (int16_t)(position * 1024.0f + 0.5f);
+    delayMixGains = (wet << 16) | dry;
+  }
+
+  /** Current wet gain for an extra tap. Read on the audio owner after next(). */
+  int32_t currentWetGainQ16() const { return wetGainQ16; }
+
   /** @return Delay dry/wet mix, from 0.0 to 1.0. */
   float getDelayMix() {
     return delayMix * 0.0009765625f;
@@ -270,6 +286,9 @@ public:
     scanRate = _targetScanRate; // flush any pending slews
     delayLevel = _targetDelayLevel;
     feedbackLevel = _targetFeedbackLevel;
+    const uint32_t gains = delayMixGains;
+    dryGainQ16 = (gains & 0xffff) * 64;
+    wetGainQ16 = (gains >> 16) * 64;
     uint32_t rfs = scanRate < 65536U ? scanRate : 65536U;
     smoothCoeff = (uint16_t)(2048U + ((rfs * 6144U) >> 16));
   }
@@ -306,57 +325,71 @@ public:
   /** Process separate dry and delay-send inputs using the same single-owner processing. Use only when one audio core owns this instance.
    */
   inline int16_t nextUnlocked(int32_t dryInput, int32_t delaySendInput) {
-    const uint32_t render__targetScanRate = _targetScanRate;
-    const int16_t render__targetDelayLevel = _targetDelayLevel;
-    const uint32_t renderDelayMixGains = delayMixGains;
-    const int32_t renderDryGain = renderDelayMixGains & 0xFFFF;
-    const int32_t renderWetGain = renderDelayMixGains >> 16;
-    const int16_t render__targetFeedbackLevel = _targetFeedbackLevel;
-    const bool render_delayFeedback = delayFeedback;
-    const byte render_filtered = filtered;
+    // Each control is independent. The dry/wet pair is one packed value.
+    #if IS_ESP32() || IS_RP2040()
+    const uint32_t targetRate = _targetScanRate.load(std::memory_order_relaxed);
+    const int16_t targetLevel = _targetDelayLevel.load(std::memory_order_relaxed);
+    const int16_t targetFeedback = _targetFeedbackLevel.load(std::memory_order_relaxed);
+    const uint32_t gains = delayMixGains.load(std::memory_order_relaxed);
+    #else
+    const uint32_t targetRate = _targetScanRate;
+    const int16_t targetLevel = _targetDelayLevel;
+    const int16_t targetFeedback = _targetFeedbackLevel;
+    const uint32_t gains = delayMixGains;
+    #endif
+    // Smooth both gains independently for cosine/sine panning.
+    const int32_t wetDelta = (int32_t)(gains >> 16) * 64 - wetGainQ16;
+    const int32_t dryDelta = (int32_t)(gains & 0xffff) * 64 - dryGainQ16;
+    if (wetDelta > 0) wetGainQ16 += (wetDelta + 127) >> 7;
+    else if (wetDelta < 0) wetGainQ16 -= (-wetDelta + 127) >> 7;
+    if (dryDelta > 0) dryGainQ16 += (dryDelta + 127) >> 7;
+    else if (dryDelta < 0) dryGainQ16 -= (-dryDelta + 127) >> 7;
+    const int32_t renderWetGain = (wetGainQ16 + 32) >> 6;
+    const int32_t renderDryGain = (dryGainQ16 + 32) >> 6;
     // Slew all hot parameters to avoid buffer-seam clicks on adjustment.
-    if (scanRate != render__targetScanRate) {
-      if (render__targetScanRate > scanRate) {
-        uint32_t d = render__targetScanRate - scanRate;
+    if (scanRate != targetRate) {
+      if (targetRate > scanRate) {
+        uint32_t d = targetRate - scanRate;
         scanRate += (d < SCAN_RATE_SLEW) ? d : SCAN_RATE_SLEW;
       } else {
-        uint32_t d = scanRate - render__targetScanRate;
+        uint32_t d = scanRate - targetRate;
         scanRate -= (d < SCAN_RATE_SLEW) ? d : SCAN_RATE_SLEW;
       }
       uint32_t rfs = scanRate < 65536U ? scanRate : 65536U;
       smoothCoeff = (uint16_t)(2048U + ((rfs * 6144U) >> 16));
     }
-    if (delayLevel != render__targetDelayLevel) {
-      int16_t d = render__targetDelayLevel - delayLevel;
+    if (delayLevel != targetLevel) {
+      int16_t d = targetLevel - delayLevel;
       delayLevel += (d > LEVEL_SLEW) ? LEVEL_SLEW : (d < -LEVEL_SLEW) ? -LEVEL_SLEW : d;
     }
-    if (feedbackLevel != render__targetFeedbackLevel) {
-      int16_t d = render__targetFeedbackLevel - feedbackLevel;
+    if (feedbackLevel != targetFeedback) {
+      int16_t d = targetFeedback - feedbackLevel;
       feedbackLevel += (d > LEVEL_SLEW) ? LEVEL_SLEW : (d < -LEVEL_SLEW) ? -LEVEL_SLEW : d;
     }
 
     // Accumulate inputs for anti-aliasing at low scan rates.
     inputAccum += delaySendInput;
     inputCount++;
-    uint32_t prevPhase = phase;
+    // bufferIndex tracks whole steps. Keep only the fractional remainder.
     phase += scanRate;
-    uint16_t prevPos = prevPhase >> 16;
-    uint16_t currPos = phase >> 16;
-    if (phase >= (BUFFER_SIZE << 16)) {
-      phase -= (BUFFER_SIZE << 16);
-      currPos = (currPos >= BUFFER_SIZE) ? currPos - BUFFER_SIZE : currPos;
-    }
-    int16_t steps = currPos - prevPos;
-    if (steps < 0) steps += BUFFER_SIZE;
+    const uint32_t steps = phase >> 16;
+    phase &= 0xFFFFu;
 
     if (steps > 0) {
+      #if IS_ESP32() || IS_RP2040()
+      const byte filterMode = filtered.load(std::memory_order_relaxed);
+      const bool feedbackEnabled = delayFeedback.load(std::memory_order_relaxed);
+      #else
+      const byte filterMode = filtered;
+      const bool feedbackEnabled = delayFeedback;
+      #endif
       int32_t outValue = delayBuffer[bufferIndex];
-      if (render_filtered > 0) {
-        if (render_filtered == 1) {
+      if (filterMode > 0) {
+        if (filterMode == 1) {
           outValue = (outValue * 3 + prevOutValue) >> 2;
-        } else if (render_filtered == 2) {
+        } else if (filterMode == 2) {
           outValue = (outValue + prevOutValue) >> 1;
-        } else if (render_filtered == 3) {
+        } else if (filterMode == 3) {
           outValue = (outValue + prevOutValue * 3) >> 2;
         } else {
           outValue = (outValue + prevOutValue * 7) >> 3;
@@ -376,10 +409,10 @@ public:
       } else {
         writeValue = delaySendInput;
       }
-      if (render_delayFeedback) {
+      if (feedbackEnabled) {
         writeValue += (holdValue * feedbackLevel) >> 10;
       }
-      delayBuffer[bufferIndex] = softSaturate(writeValue);
+      delayBuffer[bufferIndex] = softClipFeedbackSum(writeValue);
       bufferIndex = (bufferIndex + steps) & BUFFER_MASK;
     }
 
@@ -391,7 +424,7 @@ public:
     // output range, reduce only the wet contribution; saturating the combined
     // signal would add BBD-style harmonics to the initial dry tone as well.
     int32_t dryValue = (int32_t)(((int64_t)dryInput * renderDryGain) >> 10);
-    int32_t wetValue = (int32_t)(((int64_t)lastResult * renderWetGain) >> 10);
+    int32_t wetValue = (int32_t)((lastResult * renderWetGain) >> 10);
     dryValue = max((int32_t)MIN_16, min((int32_t)MAX_16, dryValue));
     const int32_t wetMinimum = (int32_t)MIN_16 - dryValue;
     const int32_t wetMaximum = (int32_t)MAX_16 - dryValue;
