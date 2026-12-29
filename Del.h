@@ -15,6 +15,8 @@
 #ifndef DEL_H_
 #define DEL_H_
 
+#include <stdint.h>
+
 #if IS_ESP32()
   #include <esp_heap_caps.h>
 #endif
@@ -54,15 +56,13 @@ private:
   int16_t delayMix = 1024;
   uint32_t delayMixGains = 1024UL << 16;
   #endif
-  bool useHeapAllocation = false;
   int8_t internalMemoryPreference = 0; // 0=automatic, 1=internal, -1=PSRAM
   bool preferredInternalAllocation = false;
 
-  /** Compress feedback-loop sums above a soft knee without changing normal
-   * 16-bit signals. The bounded inputs keep every intermediate in int32_t.
-   */
+  // Both delays sum a bounded send and feedback sample. Leave the lower
+  // 75% untouched and compress peaks towards the 16-bit limit.
   static inline int16_t softClipFeedbackSum(int32_t sample) {
-    const int32_t knee = 24576; // 75% of positive full scale
+    const int32_t knee = 24576;
     const int32_t range = 8192;
     const int32_t magnitude = sample < 0 ? -sample : sample;
     if (magnitude <= knee) return (int16_t)sample;
@@ -74,15 +74,8 @@ private:
   }
 
   void releaseBuffer() {
-    if (!delayBuffer) return;
-    #if IS_ESP32()
-      if (useHeapAllocation) free(delayBuffer);
-      else delete[] delayBuffer;
-    #else
-      delete[] delayBuffer;
-    #endif
+    free(delayBuffer);
     delayBuffer = nullptr;
-    useHeapAllocation = false;
     preferredInternalAllocation = false;
   }
 
@@ -137,43 +130,25 @@ public:
 
     delayBufferSize_samples = maxDelayTime_ms * SAMPLE_RATE * 0.001;
 
-    #if IS_ESP32()
-      if (internalMemoryPreference > 0 && delayBufferSize_samples > 0) {
-        delayBuffer = static_cast<int16_t*>(heap_caps_malloc(
-            (size_t)delayBufferSize_samples * sizeof(int16_t),
-            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-        preferredInternalAllocation = delayBuffer != nullptr;
-        useHeapAllocation = preferredInternalAllocation;
-      }
-      // Short delay lines use the bounded automatic preference by default.
-      if (!delayBuffer && internalMemoryPreference == 0) {
-        delayBuffer = static_cast<int16_t*>(M16MemoryDetail::trySmallInternal(
-            (size_t)delayBufferSize_samples * sizeof(int16_t)));
-        preferredInternalAllocation = delayBuffer != nullptr;
-        useHeapAllocation = preferredInternalAllocation;
-      }
-      // Try PSRAM allocation with size checking (silent for delay buffers).
-      if (!delayBuffer) {
-        delayBuffer = psramAllocInt16(delayBufferSize_samples, nullptr);
-        useHeapAllocation = delayBuffer != nullptr;
-      }
-      if (!delayBuffer) {
-        // Fallback to regular heap; a failed allocation returns nullptr.
-        delayBuffer = new(std::nothrow) int16_t[delayBufferSize_samples];
-        useHeapAllocation = false;
-      }
-    #else
-      delayBuffer = new(std::nothrow) int16_t[delayBufferSize_samples];
-      useHeapAllocation = false;
-    #endif
-
+    writePos = 0;
+    prevOutValue = 0;
+    if (!delayBufferSize_samples) {
+      delayTime_samples = 0;
+      delayTime_ms = 0;
+      return;
+    }
+    delayBuffer = M16MemoryDetail::allocateEffectSamples(
+        delayBufferSize_samples, nullptr, internalMemoryPreference, &preferredInternalAllocation);
     if (!delayBuffer) {
       Serial.println("ERROR: Del buffer allocation failed!");
       delayBufferSize_samples = 0;
       maxDelayTime_ms = 0;
       return;
     }
-    empty();
+    if (getDelayLength() > delayBufferSize_samples) {
+      delayTime_samples = delayBufferSize_samples;
+      delayTime_ms = maxDelayTime_ms;
+    }
   }
 
   /** Constructor.
@@ -358,12 +333,8 @@ public:
 	*/
 	inline
 	int16_t next(int32_t inValue) {
-    int32_t outValue = 0;
-    if (delayTime_samples > 0) {
-      outValue = read();
-      if (outValue > MAX_16) outValue = MAX_16;
-      if (outValue < MIN_16) outValue = MIN_16;
-    }
+    const unsigned int length = getDelayLength();
+    const int32_t outValue = length ? readTap(length, 0) : 0;
     if (delayFeedback) {
       const int16_t feedback = feedbackLevel;
       inValue = inValue + ((outValue * feedback + 512)>>10);
@@ -389,18 +360,8 @@ public:
 
   /** Process separate dry and delay-send inputs using the same single-owner processing. */
   inline int16_t nextUnlocked(int32_t dryInput, int32_t delaySendInput) {
-    int32_t outValue = 0;
-    const unsigned int activeDelaySamples =
-        #if IS_ESP32() || IS_RP2040()
-        delayTime_samples.load(std::memory_order_relaxed);
-        #else
-        delayTime_samples;
-        #endif
-    if (activeDelaySamples > 0) {
-      outValue = read();
-      if (outValue > MAX_16) outValue = MAX_16;
-      if (outValue < MIN_16) outValue = MIN_16;
-    }
+    const unsigned int length = getDelayLength();
+    const int32_t outValue = length ? readTap(length, 0) : 0;
     const bool feedbackEnabled =
         #if IS_ESP32() || IS_RP2040()
         delayFeedback.load(std::memory_order_relaxed);
@@ -455,14 +416,14 @@ public:
   */
   inline
 	int16_t read(int pos) {
-    if (!delayBuffer) return 0;  
+    return readTap(getDelayLength(), pos);
+  }
+
+private:
+  // Use the same delay length for the bypass decision and the tap lookup.
+  inline int16_t readTap(unsigned int activeDelaySamples, int pos) {
+    if (!delayBuffer) return 0;
     int outValue = 0;
-    const unsigned int activeDelaySamples =
-        #if IS_ESP32() || IS_RP2040()
-        delayTime_samples.load(std::memory_order_relaxed);
-        #else
-        delayTime_samples;
-        #endif
     int readPos = writePos - activeDelaySamples + pos;
     if (readPos < 0) readPos += delayBufferSize_samples;
     if (readPos >= (int)delayBufferSize_samples) {
@@ -495,6 +456,7 @@ public:
     return (outValue * outputLevel)>>10;
   }
 
+public:
   /** Read adjacent raw delay taps with Q15 linear interpolation.
    *  Fraction 0 is the configured tap; 32768 is one sample older.
    *  Bypasses read filtering and level scaling; use for custom feedback
@@ -504,13 +466,7 @@ public:
    *  Only the audio owner may advance or resize this delay.
    */
   inline int16_t readInterpolatedRaw(int fractionQ15, uint32_t validHistory = UINT32_MAX) {
-    const unsigned int delaySamples =
-        #if IS_ESP32() || IS_RP2040()
-        delayTime_samples.load(std::memory_order_relaxed);
-        #else
-        delayTime_samples;
-        #endif
-    return readInterpolatedRawAt(delaySamples, fractionQ15, validHistory);
+    return readInterpolatedRawAt(getDelayLength(), fractionQ15, validHistory);
   }
 
   /** Read an explicit fractional delay tap without changing the configured
