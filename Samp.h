@@ -15,24 +15,10 @@
 #ifndef SAMP_H_
 #define SAMP_H_
 
-// Thread-safety for the 64-bit phase on 32-bit ESP32 and RP2040.
-// Use atomic<bool>: the RP2040 Arduino toolchain does not provide the
-// __atomic_test_and_set runtime symbol required by std::atomic_flag.
+// Playback phase and envelope state belong to one renderer. The control
+// task publishes 32-bit frame positions, speed and playback commands.
 #if IS_ESP32() || IS_RP2040()
-  #include <atomic>
-  #define SAMP_LOCK_DECLARE() std::atomic<bool> _phaseLock{false};
-  #define SAMP_LOCK() \
-    do { \
-      bool _sampExpected = false; \
-      while (!_phaseLock.compare_exchange_weak(_sampExpected, true, std::memory_order_acquire)) { \
-        _sampExpected = false; \
-      } \
-    } while (0)
-  #define SAMP_UNLOCK() _phaseLock.store(false, std::memory_order_release)
-#else
-  #define SAMP_LOCK_DECLARE()
-  #define SAMP_LOCK()
-  #define SAMP_UNLOCK()
+#include <atomic>
 #endif
 
 class Samp {
@@ -45,20 +31,24 @@ public:
 
   /** Initialize or update the shared envelope table
    * Allocates once on first call, then refills in-place on subsequent calls.
-   * Byte writes are atomic so audio callback sees consistent values.
+   * Call while all sample renderers are quiescent.
    * @param size Number of samples in envelope table (default 2048)
    * @param curveAmount Attack/release curve proportion 0.0-1.0 (default 0.8)
    * @param type Envelope type: 0=Gaussian, 1=Cosine, 2=Linear (default 0)
    */
   static void initSharedEnvelope(int size = 2048, float curveAmount = 0.8f, int type = 0) {
+    if (size <= 0) return;
     // Allocate only if needed (first call or size change)
     if (sharedEnvTable == nullptr || sharedEnvSize != size) {
       if (sharedEnvTable) {
         free(sharedEnvTable);
       }
-      // Always use regular RAM for envelope table (not PSRAM)
-      // PSRAM access latency causes timing issues in audio callbacks
-      sharedEnvTable = (uint8_t*)calloc(size, sizeof(uint8_t));
+      // Prefer internal RAM for the small shared audio-rate envelope table.
+      #if IS_ESP32()
+        sharedEnvTable = static_cast<uint8_t*>(M16MemoryDetail::allocateDspBuffer((size_t)size));
+        if (!sharedEnvTable)
+      #endif
+        sharedEnvTable = (uint8_t*)calloc(size, sizeof(uint8_t));
 
       if (!sharedEnvTable) {
         Serial.println("ERROR: Failed to allocate shared envelope");
@@ -167,7 +157,7 @@ public:
     Serial.println("Shared envelope initialized: " + String(size) + " bytes, type " + String(type));
   }
 
-  /** Free the shared envelope table */
+  /** Free the shared envelope table while all sample renderers are quiescent. */
   static void freeSharedEnvelope() {
     if (sharedEnvTable) {
       free(sharedEnvTable);
@@ -195,9 +185,12 @@ public:
     setLoopingOff();
     endpos_fractional = (uint64_t)buffer_size << 32;
     startpos_fractional = 0;
+    #if IS_ESP32() || IS_RP2040()
+    requestedEnd.store(buffer_size, std::memory_order_relaxed);
+    #endif
   }
 
-  /** Set the sample buffer
+  /** Set the sample buffer while the renderer is stopped.
    * @param BUFFER_NAME Pointer to sample data array
    * @param FRAME_COUNT Number of frames
    * @param BUFFER_SAMPLE_RATE Sample rate of the buffer data
@@ -212,6 +205,11 @@ public:
     endpos_fractional = (uint64_t)buffer_size << 32;
     phase_increment_fractional = ((uint64_t)buffer_sample_rate << 16) / SAMPLE_RATE;
     phaseInc64 = (uint64_t)phase_increment_fractional << 16;  // Pre-compute for hot path
+    #if IS_ESP32() || IS_RP2040()
+    requestedStart.store(0, std::memory_order_relaxed);
+    requestedEnd.store(buffer_size, std::memory_order_relaxed);
+    requestedIncrement.store(phase_increment_fractional, std::memory_order_relaxed);
+    #endif
   }
 
   /** Set start position in frames
@@ -221,9 +219,11 @@ public:
     if (zeroCrossing && buffer) {
       startpos = findNearestZeroCrossing(startpos);
     }
-    SAMP_LOCK();
+    #if IS_ESP32() || IS_RP2040()
+    requestedStart.store((uint32_t)startpos, std::memory_order_relaxed);
+    #else
     startpos_fractional = (uint64_t)startpos << 32;
-    SAMP_UNLOCK();
+    #endif
   }
 
   /** Set envelope phase offset for out-of-phase multi-voice playback
@@ -241,15 +241,22 @@ public:
 
   /** Begin playback from start position (or end if reverse) */
   inline void start() {
-    SAMP_LOCK();
-    envPhase = envPhaseOffset;  // Apply phase offset for multi-voice envelope staggering
+    #if IS_ESP32() || IS_RP2040()
+    requestedEnvelope.store(true, std::memory_order_relaxed);
+    publishPlaybackCommand(1);
+    #else
+    startOwned();
+    #endif
+  }
+
+private:
+  void startOwned() {
+    envPhase = (uint32_t)envPhaseOffset;  // Apply phase offset for multi-voice envelope staggering
     envComplete = false;  // Never start as complete - let the envelope play through
     envHasWrapped = false;  // Reset wrap tracking
-    envStartPhase = envPhaseOffset;  // Remember start position to detect full cycle completion
+    envStartPhase = (uint32_t)envPhaseOffset;  // Remember start position to detect full cycle completion
 
     // Calculate envelope increment for segment duration
-    // Note: On dual-core, both phase and envelope advance at 2x rate,
-    // maintaining their ratio — no dual-core compensation needed here
     uint32_t segmentFrames = (uint32_t)((endpos_fractional - startpos_fractional) >> 32);
     if (segmentFrames > 0 && sharedEnvInitialized && sharedEnvSize > 0) {
       uint64_t numerator = (uint64_t)sharedEnvSize * phase_increment_fractional;
@@ -268,13 +275,19 @@ public:
       phase_fractional = startpos_fractional;
     }
 
+    publishPhase();
     playing = true;
-    SAMP_UNLOCK();
   }
+
+public:
 
   /** Halt playback */
   inline void stop() {
+    #if IS_ESP32() || IS_RP2040()
+    publishPlaybackCommand(2);
+    #else
     playing = false;
+    #endif
   }
 
   /** Set start position and begin playback
@@ -292,23 +305,33 @@ public:
     if (zeroCrossing && buffer) {
       end = findNearestZeroCrossing(end);
     }
-    SAMP_LOCK();
+    #if IS_ESP32() || IS_RP2040()
+    requestedEnd.store((uint32_t)end, std::memory_order_relaxed);
+    #else
     endpos_fractional = (uint64_t)end << 32;
-    SAMP_UNLOCK();
+    #endif
   }
 
   /** Get actual start position (after zero-crossing adjustment)
    * @return Start position in frames
    */
   inline unsigned long getStart() {
+    #if IS_ESP32() || IS_RP2040()
+    return requestedStart.load(std::memory_order_relaxed);
+    #else
     return startpos_fractional >> 32;
+    #endif
   }
 
   /** Get actual end position (after zero-crossing adjustment)
    * @return End position in frames
    */
   inline unsigned long getEnd() {
+    #if IS_ESP32() || IS_RP2040()
+    return requestedEnd.load(std::memory_order_relaxed);
+    #else
     return endpos_fractional >> 32;
+    #endif
   }
 
   /** Enable looping */
@@ -337,11 +360,11 @@ public:
    * @return Audio sample
    */
   inline int16_t next() {
+    consumePlaybackCommands();
     if (!playing) return 0;
     if (!buffer || buffer_size == 0) return 0;
     if (num_channels != 1) return 0;
 
-    SAMP_LOCK();
 
     // Boundary check depends on playback direction
     if (reverse) {
@@ -352,7 +375,6 @@ public:
           envComplete = false;
         } else {
           playing = false;
-          SAMP_UNLOCK();
           return 0;
         }
       }
@@ -364,7 +386,6 @@ public:
           envComplete = false;
         } else {
           playing = false;
-          SAMP_UNLOCK();
           return 0;
         }
       }
@@ -373,7 +394,6 @@ public:
     uint32_t sampleIndex = phase_fractional >> 32;
     if (sampleIndex >= buffer_size) {
       playing = false;  // end grain so next() can re-trigger; without this the voice stalls
-      SAMP_UNLOCK();
       return 0;
     }
 
@@ -436,33 +456,28 @@ public:
       _nzsState = out;
     }
 
-    // Claim reorder seq# while lock is held so phase order == output order.
-    // Eliminates the race where the other core steals an earlier seq# after
-    // this lock is released but before i2s_write_samples() is called.
+    // Claim the output sequence after the owner has advanced the phase.
 #if IS_ESP32() && M16_REORDER_BUFFER_ENABLE
     m16_claimReorderSeq();
 #endif
 
-    SAMP_UNLOCK();
     return out;
   }
 
-  /** Get next stereo sample pair (thread-safe, recommended for dual-core ESP32)
+  /** Get next stereo sample pair (single-owner stereo playback)
    * @param outLeft Reference to receive left channel sample
    * @param outRight Reference to receive right channel sample
    * @return true if still playing, false if grain ended (avoids separate isPlaying() call)
    */
   inline bool nextStereo(int16_t& outLeft, int16_t& outRight) {
-    // Quick check without lock - playing is volatile so this is safe
+    consumePlaybackCommands();
+    // Check playback after applying control commands.
     if (!playing || !buffer || buffer_size == 0 || num_channels != 2) {
       outLeft = 0;
       outRight = 0;
       return false;
     }
 
-    // === LOCKED SECTION: Read phase, check bounds, advance phase ===
-    // Keep lock time minimal - only for 64-bit phase operations
-    SAMP_LOCK();
 
     // Cache 64-bit values to local 32-bit where possible
     uint32_t sampleIndex = (uint32_t)(phase_fractional >> 32);
@@ -484,7 +499,6 @@ public:
         envComplete = false;
       } else {
         playing = false;
-        SAMP_UNLOCK();
         outLeft = 0;
         outRight = 0;
         return false;  // Grain ended
@@ -494,18 +508,18 @@ public:
     // Bounds check
     if (sampleIndex >= buffer_size) {
       playing = false;  // end grain so nextStereo() can re-trigger; without this the voice stalls
-      SAMP_UNLOCK();
       outLeft = 0;
       outRight = 0;
       return false;
     }
 
-    // Advance phase now (while we have the lock)
+    // Advance the playback phase.
     // Pre-computed 64-bit increment avoids shift in hot path
     if (reverse) {
       decrementPhase();
     } else {
       phase_fractional += phaseInc64;
+      publishPhase();
     }
 
     // Cache envelope state
@@ -529,13 +543,11 @@ public:
       }
     }
 
-    // Claim reorder seq# while lock is held — same race fix as next().
+    // Claim the output sequence after advancing playback.
 #if IS_ESP32() && M16_REORDER_BUFFER_ENABLE
     m16_claimReorderSeq();
 #endif
 
-    SAMP_UNLOCK();
-    // === END LOCKED SECTION ===
 
     // All calculations below use local variables - no lock needed
     uint32_t bufIdx = sampleIndex << 1;  // sampleIndex * 2, bit shift is faster
@@ -599,15 +611,15 @@ public:
   }
 
   /** Get next left channel sample (call before nextRight)
-   * WARNING: Not thread-safe as a pair on dual-core ESP32. Use nextStereo() instead.
+   * Call both channel methods from the same renderer.
    * @return Left channel sample
    */
   inline int16_t nextLeft() {
+    consumePlaybackCommands();
     if (!playing) return 0;
     if (!buffer || buffer_size == 0) return 0;
     if (num_channels != 2) return 0;
 
-    SAMP_LOCK();
 
     // Boundary check depends on playback direction
     if (reverse) {
@@ -618,7 +630,6 @@ public:
           envComplete = false;
         } else {
           playing = false;
-          SAMP_UNLOCK();
           return 0;
         }
       }
@@ -630,7 +641,6 @@ public:
           envComplete = false;
         } else {
           playing = false;
-          SAMP_UNLOCK();
           return 0;
         }
       }
@@ -638,7 +648,6 @@ public:
 
     uint32_t sampleIndex = phase_fractional >> 32;
     if (sampleIndex >= buffer_size) {
-      SAMP_UNLOCK();
       return 0;
     }
     int16_t out = buffer[sampleIndex * 2];
@@ -654,20 +663,19 @@ public:
       }
     }
 
-    SAMP_UNLOCK();
     return out;
   }
 
   /** Get next right channel sample (call after nextLeft)
-   * WARNING: Not thread-safe as a pair on dual-core ESP32. Use nextStereo() instead.
+   * Call both channel methods from the same renderer.
    * @return Right channel sample
    */
   inline int16_t nextRight() {
+    consumePlaybackCommands();
     if (!playing) return 0;
     if (!buffer || buffer_size == 0) return 0;
     if (num_channels != 2) return 0;
 
-    SAMP_LOCK();
 
     // Boundary check depends on playback direction
     if (reverse) {
@@ -678,7 +686,6 @@ public:
           envComplete = false;
         } else {
           playing = false;
-          SAMP_UNLOCK();
           return 0;
         }
       }
@@ -690,7 +697,6 @@ public:
           envComplete = false;
         } else {
           playing = false;
-          SAMP_UNLOCK();
           return 0;
         }
       }
@@ -698,7 +704,6 @@ public:
 
     uint32_t sampleIndex = phase_fractional >> 32;
     if (sampleIndex >= buffer_size) {
-      SAMP_UNLOCK();
       return 0;
     }
     int16_t out = buffer[sampleIndex * 2 + 1];
@@ -734,22 +739,23 @@ public:
       incrementPhase();
     }
 
-    SAMP_UNLOCK();
     return out;
   }
 
   /** @return true if sample is currently playing */
   inline boolean isPlaying() {
+    #if IS_ESP32() || IS_RP2040()
+    const uint32_t command = playbackCommand.load(std::memory_order_acquire);
+    if (command != 0) return (command & 3U) == 1;
     if (!playing) return false;
-    SAMP_LOCK();
-    bool result;
-    if (reverse) {
-      result = (phase_fractional > startpos_fractional);
-    } else {
-      result = (phase_fractional < endpos_fractional);
-    }
-    SAMP_UNLOCK();
-    return result;
+    const uint32_t phase = publishedPhase.load(std::memory_order_relaxed);
+    return reverse ? phase > requestedStart.load(std::memory_order_relaxed)
+                   : phase < requestedEnd.load(std::memory_order_relaxed);
+    #else
+    if (!playing) return false;
+    return reverse ? phase_fractional > startpos_fractional
+                   : phase_fractional < endpos_fractional;
+    #endif
   }
 
   /** Set base pitch (pitch at normal playback speed)
@@ -781,11 +787,12 @@ public:
    */
   inline void setFreq(float frequency) {
     unsigned long newInc = (unsigned long)(((uint64_t)buffer_sample_rate << 16) * frequency / (SAMPLE_RATE * base_freq));
-    uint64_t newInc64 = (uint64_t)newInc << 16;
-    SAMP_LOCK();
+    #if IS_ESP32() || IS_RP2040()
+    requestedIncrement.store((uint32_t)newInc, std::memory_order_relaxed);
+    #else
     phase_increment_fractional = newInc;
-    phaseInc64 = newInc64;
-    SAMP_UNLOCK();
+    phaseInc64 = (uint64_t)newInc << 16;
+    #endif
   }
 
   /** Set playback pitch relative to base pitch
@@ -810,16 +817,22 @@ public:
   inline void setSpeed(float speed) {
     if (speed <= 0) speed = 1.0f;
     unsigned long newInc = (unsigned long)(((uint64_t)buffer_sample_rate << 16) * speed / SAMPLE_RATE);
-    uint64_t newInc64 = (uint64_t)newInc << 16;
-    SAMP_LOCK();
+    #if IS_ESP32() || IS_RP2040()
+    requestedIncrement.store((uint32_t)newInc, std::memory_order_relaxed);
+    #else
     phase_increment_fractional = newInc;
-    phaseInc64 = newInc64;
-    SAMP_UNLOCK();
+    phaseInc64 = (uint64_t)newInc << 16;
+    #endif
   }
 
   /** @return Current playback speed multiplier */
   inline float getSpeed() {
-    return (float)phase_increment_fractional * SAMPLE_RATE / ((float)buffer_sample_rate * 65536.0f);
+    #if IS_ESP32() || IS_RP2040()
+    const uint32_t increment = requestedIncrement.load(std::memory_order_relaxed);
+    #else
+    const uint32_t increment = phase_increment_fractional;
+    #endif
+    return (float)increment * SAMPLE_RATE / ((float)buffer_sample_rate * 65536.0f);
   }
 
   /** @return Size of the sample buffer in frames (includes extension if allocated) */
@@ -829,12 +842,20 @@ public:
 
   /** @return Current phase position as frame index */
   unsigned long getPhaseIndex() {
+    #if IS_ESP32() || IS_RP2040()
+    return publishedPhase.load(std::memory_order_relaxed);
+    #else
     return phase_fractional >> 32;
+    #endif
   }
 
   /** Disable amplitude envelope */
   void setEnvelopeOff() {
+    #if IS_ESP32() || IS_RP2040()
+    requestedEnvelope.store(false, std::memory_order_relaxed);
+    #else
     envelopeOn = false;
+    #endif
   }
 
   /** Print envelope visualization to Serial
@@ -1070,12 +1091,48 @@ public:
   }
 
 private:
-  // Per-instance spinlock for thread-safe 64-bit phase access on ESP32
-  SAMP_LOCK_DECLARE();
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<uint32_t> requestedStart{0}, requestedEnd{0}, requestedIncrement{65536};
+  std::atomic<uint32_t> playbackCommand{0}, publishedPhase{0};
+  std::atomic<bool> requestedEnvelope{true};
+  uint32_t commandGeneration = 0; // Control publisher only.
+
+  void publishPlaybackCommand(uint32_t command) {
+    commandGeneration += 4;
+    playbackCommand.store(commandGeneration | command, std::memory_order_release);
+  }
+  #endif
+
+  inline void consumePlaybackCommands() {
+    #if IS_ESP32() || IS_RP2040()
+    const uint32_t command = playbackCommand.load(std::memory_order_acquire);
+    startpos_fractional = (uint64_t)requestedStart.load(std::memory_order_relaxed) << 32;
+    endpos_fractional = (uint64_t)requestedEnd.load(std::memory_order_relaxed) << 32;
+    const uint32_t increment = requestedIncrement.load(std::memory_order_relaxed);
+    if (increment != phase_increment_fractional) {
+      phase_increment_fractional = increment;
+      phaseInc64 = (uint64_t)increment << 16;
+    }
+    if (command != 0) {
+      if ((command & 3U) == 1) startOwned();
+      else playing = false;
+      uint32_t expected = command;
+      playbackCommand.compare_exchange_strong(expected, 0, std::memory_order_release, std::memory_order_relaxed);
+    }
+    if (!requestedEnvelope.load(std::memory_order_relaxed)) envelopeOn = false;
+    #endif
+  }
+
+  inline void publishPhase() {
+    #if IS_ESP32() || IS_RP2040()
+    publishedPhase.store((uint32_t)(phase_fractional >> 32), std::memory_order_relaxed);
+    #endif
+  }
 
   /** Increment playback phase (forward) */
   inline void incrementPhase() {
     phase_fractional += (uint64_t)phase_increment_fractional << 16;
+    publishPhase();
   }
 
   /** Decrement playback phase (reverse) */
@@ -1086,15 +1143,28 @@ private:
     } else {
       phase_fractional = 0;  // Prevent underflow
     }
+    publishPhase();
   }
 
   volatile uint64_t phase_fractional = 0;
   volatile uint32_t phase_increment_fractional = 65536;
   uint64_t phaseInc64 = (uint64_t)65536 << 16;  // Pre-computed 64-bit increment for hot path
   const int16_t * buffer = nullptr;
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<bool> playing{false};
+  #else
   volatile bool playing = false;
+  #endif
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<bool> looping{false};
+  #else
   bool looping = false;
+  #endif
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<bool> reverse{false};
+  #else
   volatile bool reverse = false;  // Reverse playback direction
+  #endif
   volatile uint64_t startpos_fractional = 0;
   volatile uint64_t endpos_fractional = 0;
   uint32_t buffer_size = 0;
@@ -1107,18 +1177,42 @@ private:
   volatile uint32_t envPhaseIncrement = 0;
   volatile bool envComplete = false;
   volatile bool envHasWrapped = false;  // Track if envelope has wrapped around
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<uint32_t> envPhaseOffset{0};
+  #else
   uint32_t envPhaseOffset = 0;  // Starting envelope phase offset (0 = normal, 0x80000000 = 50%)
+  #endif
   uint32_t envStartPhase = 0;  // Remember start phase for cycle completion detection
   bool zeroCrossing = true;  // Auto-adjust start/end to nearest zero crossing
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<bool> interpolate{false};
+  #else
   bool interpolate = false;  // Linear interpolation for smoother playback at non-unity speeds
+  #endif
 
   // Edge fade settings (fade in at start, fade out at end)
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<bool> edgeFadeEnabled{false};
+  #else
   bool edgeFadeEnabled = false;
+  #endif
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<uint32_t> edgeFadeSamples{441};
+  #else
   uint32_t edgeFadeSamples = 441;  // Default 10ms at 44100Hz
+  #endif
 
   // Near-zero smoothing — reduces spike artifacts at zero crossings
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<bool> nearZeroSmooth{false};
+  #else
   bool nearZeroSmooth = false;
+  #endif
+  #if IS_ESP32() || IS_RP2040()
+  std::atomic<int16_t> _nzsThreshold{1024};
+  #else
   int16_t _nzsThreshold = 1024;   // abs(sample) below this gets averaged with prev
+  #endif
   int16_t _nzsState    = 0;       // mono / stereo-left filter state
   int16_t _nzsStateR   = 0;       // stereo-right filter state
 
@@ -1135,7 +1229,8 @@ private:
 
     // Ensure fade doesn't exceed half the segment
     uint32_t maxFade = segmentLength / 2;
-    uint32_t fadeSamples = (edgeFadeSamples < maxFade) ? edgeFadeSamples : maxFade;
+    const uint32_t configuredFade = edgeFadeSamples;
+    uint32_t fadeSamples = (configuredFade < maxFade) ? configuredFade : maxFade;
     if (fadeSamples < 2) return 1.0f;
 
     // Distance from start
