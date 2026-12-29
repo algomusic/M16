@@ -24,9 +24,6 @@
 class Phys {
 
   public:
-    #if IS_ESP32() || IS_RP2040()
-    std::atomic<bool> _physLock{false};
-    #endif
 
     /** Constructor */
     Phys() {
@@ -187,9 +184,11 @@ class Phys {
     inline
     int16_t pluck(int16_t audioIn, float pluckFreq, float depth) {
       if (!pluckBufferEstablished) initPluckBuffer();
-    M16_ATOMIC_GUARD(_physLock, {
+      if (!pluckBufferEstablished) return 0;
+    {
       #if IS_ESP32() || IS_RP2040()
-      if (pluckResetRequested.exchange(false, std::memory_order_acq_rel)) {
+      if (pluckResetRequested.load(std::memory_order_relaxed) &&
+          pluckResetRequested.exchange(false, std::memory_order_acq_rel)) {
         beginPluckReset();
       }
       #else
@@ -276,7 +275,7 @@ class Phys {
       float wet = pluckStiffMix * pluckAllpass.next(out);
       pluckCached = clip16(dry + wet);
       }
-      });
+      }
       return pluckCached;
     }
 
@@ -298,7 +297,8 @@ class Phys {
     inline
     int16_t waveguide(int16_t audioIn, float wgFreq, float depth) {
       if (!wgBufferEstablished) initWgBuffers();
-      M16_ATOMIC_GUARD(_physLock, {
+      if (!wgBufferEstablished) return 0;
+      {
         // Half delay: one-way travel time (N/2 in the article)
         float halfDelayF = SAMPLE_RATE * 0.5f / wgFreq;
         if (halfDelayF < 2.0f) halfDelayF = 2.0f;
@@ -318,8 +318,9 @@ class Phys {
         int32_t yMinusAtBoundary = wgLeft[br0] + (int32_t)((wgLeft[br1] - wgLeft[br0]) * fracB);
 
         // Precompute pickup position offsets (reused for reads and excitation)
-        float posR = wgPosition * halfDelayF;
-        float posL = (1.0f - wgPosition) * halfDelayF;
+        const float position = wgPosition;
+        float posR = position * halfDelayF;
+        float posL = (1.0f - position) * halfDelayF;
         if (posR < 1.0f) posR = 1.0f;
         if (posL < 1.0f) posL = 1.0f;
 
@@ -380,7 +381,7 @@ class Phys {
         float wgDry = (1.0f - wgStiffMix) * out;
         float wgWet = wgStiffMix * wgAllpass.next(out);
         wgCached = clip16(wgDry + wgWet);
-      });
+      }
       return wgCached;
     }
 
@@ -398,12 +399,16 @@ class Phys {
 
     // Pluck (Karplus-Strong) state
     const static int16_t PLUCK_BUFFER_SIZE = 1500; // lowest MIDI pitch is 24
-    int * pluckBuffer;
+    int * pluckBuffer = nullptr;
     float pluck_buffer_write_index = 0;
     int prevPluckOutput = 0;
     bool pluckBufferEstablished = false;
     int16_t pluckCached = 0;
+    #if IS_ESP32() || IS_RP2040()
+    std::atomic<float> pluckPosition{0.2f};
+    #else
     float pluckPosition = 0.2f;
+    #endif
     float pluckStiffMix = 1.0f;
     float cachedPluckFreq = -1.0f;
     float cachedPluckDelayLen = 2.0f;
@@ -424,21 +429,28 @@ class Phys {
 
     // Waveguide state
     const static int16_t WG_BUFFER_SIZE = 1500;
-    int16_t * wgRight;
-    int16_t * wgLeft;
+    int16_t * wgRight = nullptr;
+    int16_t * wgLeft = nullptr;
     int wgWritePos = 0;
     bool wgBufferEstablished = false;
     int16_t wgCached = 0;
+    #if IS_ESP32() || IS_RP2040()
+    std::atomic<float> wgPosition{0.2f};
+    #else
     float wgPosition = 0.2f;
+    #endif
     float wgStiffMix = 1.0f;
 
     void initPluckBuffer() {
-      size_t totalSize = PLUCK_BUFFER_SIZE * sizeof(int);
-      if (isPSRAMAvailable() && getFreePSRAM() > totalSize + (totalSize / 10)) {
-        pluckBuffer = (int*)psramAllocSafe(totalSize, "phys pluck");
-      } else {
-        pluckBuffer = new int[PLUCK_BUFFER_SIZE];
-      }
+      const size_t totalSize = PLUCK_BUFFER_SIZE * sizeof(int);
+      #if IS_ESP32()
+        pluckBuffer = static_cast<int*>(M16MemoryDetail::allocateDspBuffer(totalSize, "phys pluck"));
+      #else
+        if (isPSRAMAvailable() && getFreePSRAM() > totalSize + totalSize / 10)
+          pluckBuffer = (int*)psramAllocSafe(totalSize, "phys pluck");
+      #endif
+      if (!pluckBuffer) pluckBuffer = new(std::nothrow) int[PLUCK_BUFFER_SIZE];
+      if (!pluckBuffer) return;
       for (int i = 0; i < PLUCK_BUFFER_SIZE; i++) {
         pluckBuffer[i] = 0;
       }
@@ -463,13 +475,37 @@ class Phys {
     }
 
     void initWgBuffers() {
-      size_t totalSize = WG_BUFFER_SIZE * sizeof(int16_t) * 2;
-      if (isPSRAMAvailable() && getFreePSRAM() > totalSize + (totalSize / 10)) {
-        wgRight = psramAllocInt16(WG_BUFFER_SIZE, "phys wgRight");
-        wgLeft = psramAllocInt16(WG_BUFFER_SIZE, "phys wgLeft");
-      } else {
-        wgRight = new int16_t[WG_BUFFER_SIZE];
-        wgLeft = new int16_t[WG_BUFFER_SIZE];
+      #if IS_ESP32()
+        wgRight = M16MemoryDetail::allocateDspInt16(WG_BUFFER_SIZE, "phys wgRight");
+        wgLeft = M16MemoryDetail::allocateDspInt16(WG_BUFFER_SIZE, "phys wgLeft");
+        if (!wgRight || !wgLeft) {
+          free(wgRight);
+          free(wgLeft);
+          wgRight = wgLeft = nullptr;
+        }
+      #else
+        const size_t totalSize = WG_BUFFER_SIZE * sizeof(int16_t) * 2;
+        if (isPSRAMAvailable() && getFreePSRAM() > totalSize + totalSize / 10) {
+          wgRight = psramAllocInt16(WG_BUFFER_SIZE, "phys wgRight");
+          wgLeft = psramAllocInt16(WG_BUFFER_SIZE, "phys wgLeft");
+          if (!wgRight || !wgLeft) {
+            #if IS_TEENSY4()
+              if (wgRight) extmem_free(wgRight);
+              if (wgLeft) extmem_free(wgLeft);
+            #endif
+            wgRight = wgLeft = nullptr;
+          }
+        }
+      #endif
+      if (!wgRight) {
+        wgRight = new(std::nothrow) int16_t[WG_BUFFER_SIZE];
+        wgLeft = new(std::nothrow) int16_t[WG_BUFFER_SIZE];
+        if (!wgRight || !wgLeft) {
+          delete[] wgRight;
+          delete[] wgLeft;
+          wgRight = wgLeft = nullptr;
+          return;
+        }
       }
       for (int i = 0; i < WG_BUFFER_SIZE; i++) {
         wgRight[i] = 0;
