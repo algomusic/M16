@@ -198,6 +198,14 @@ public:
   #endif
   int16_t next() {
     applyPendingPhase();
+    return nextAfterPhaseUpdate();
+  }
+
+private:
+  #if defined(IRAM_ATTR)
+  __attribute__((always_inline))
+  #endif
+  inline int16_t nextAfterPhaseUpdate() {
     if (isDC) return MAX_16;
     if (pulseWidthEnabled() || isSandH || isNoise || isCrackle)
       return nextSpecial();
@@ -235,7 +243,6 @@ public:
     #endif
   }
 
-private:
   // Less frequent waveforms stay outside the common audio-rate path.
   #if defined(IRAM_ATTR)
   __attribute__((noinline))
@@ -630,7 +637,7 @@ public:
     const int intMorphAmount = morphAmountQ10 > 1024 ? 1024 : morphAmountQ10;
     if (pulseWidthEnabled()) return renderPulseWidth(0, false, false,
         secondWaveTable, intMorphAmount);
-    if (intMorphAmount == 0) return next();
+    if (intMorphAmount == 0) return nextAfterPhaseUpdate();
     int32_t sampVal;
     #if IS_ESP32() || IS_RP2040()
     {
