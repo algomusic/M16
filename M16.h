@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #if defined(ESP32) || defined(ESP_PLATFORM)
 #include <esp_heap_caps.h>
 #endif
@@ -566,6 +567,31 @@ namespace M16MemoryDetail {
   }
 }
 #endif
+
+namespace M16MemoryDetail {
+  // Zeroed sample storage for effects. Every successful path pairs with free().
+  // Preference follows Del: 0 automatic, positive internal first, negative PSRAM first.
+  inline int16_t* allocateEffectSamples(size_t count, const char* label = nullptr,
+                                        int preference = 0, bool* internal = nullptr) {
+    if (internal) *internal = false;
+    if (!count || count > SIZE_MAX / sizeof(int16_t)) return nullptr;
+    #if IS_ESP32()
+    const size_t bytes = count * sizeof(int16_t);
+    void* storage = nullptr;
+    if (preference > 0)
+      storage = heap_caps_calloc(count, sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    else if (preference == 0)
+      storage = trySmallInternal(bytes);
+    if (internal) *internal = storage != nullptr;
+    if (!storage) storage = psramAllocSafe(bytes, label);
+    if (storage) return static_cast<int16_t*>(storage);
+    #else
+    (void)label;
+    (void)preference;
+    #endif
+    return static_cast<int16_t*>(calloc(count, sizeof(int16_t)));
+  }
+}
 
 // Forward declaration — clip16 is defined at global scope after the platform blocks.
 // Needed so platform-specific functions (e.g. audioBlockWrite) can call it.
