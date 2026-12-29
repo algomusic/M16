@@ -106,6 +106,13 @@ class FX {
     /** Constructor. */
     FX() {}
 
+    ~FX() {
+      free(shapeTable);
+      free(revBuf1); // The four tank lines share one allocation.
+      free(pVerbBuffer);
+      free(chorusLfoTable);
+    }
+
     /** Reset Rungler history to an eight-bit starting pattern (default zero).
      * A mixed pattern gives more varied XOR loops at integer oscillator ratios.
      * The held output immediately reflects the seed, and clock history is low.
@@ -909,38 +916,8 @@ class FX {
     inline
     void reverbStereo(int32_t audioInLeft, int32_t audioInRight, int32_t &audioOutLeft, int32_t &audioOutRight) {
       const int renderMix = reverbMix;
-      // Thread-safe lazy initialization with mutex (dual-core platforms)
-      if (!reverbInitiated) {
-        #if IS_ESP32()
-          extern SemaphoreHandle_t audioInitMutex;
-          if (audioInitMutex != NULL && xSemaphoreTake(audioInitMutex, portMAX_DELAY)) {
-            // Double-check after acquiring mutex
-            if (!reverbInitiated) {
-              initReverb(reverbSize);
-            }
-            xSemaphoreGive(audioInitMutex);
-          } else {
-            initReverb(reverbSize);
-          }
-        #elif IS_RP2040()
-          extern mutex_t picoAudioInitMutex;
-          extern bool picoMutexInitialized;
-          if (picoMutexInitialized) {
-            mutex_enter_blocking(&picoAudioInitMutex);
-            if (!reverbInitiated) {
-              initReverb(reverbSize);
-            }
-            mutex_exit(&picoAudioInitMutex);
-          } else {
-            initReverb(reverbSize);
-          }
-        #else
-          initReverb(reverbSize);
-        #endif
-      }
+      if (!reverbInitiated) ensureStereoReverb();
 
-      audioOutLeft = reverbCacheL;
-      audioOutRight = reverbCacheR;
       processReverb(clip16(audioInLeft), clip16(audioInRight));
       audioOutLeft = mixReverbChannel(audioInLeft, revWetL, renderMix);
       audioOutRight = mixReverbChannel(audioInRight, revWetR, renderMix);
@@ -959,34 +936,7 @@ class FX {
     inline
     void reverbStereoInterp(int32_t audioInLeft, int32_t audioInRight, int32_t &audioOutLeft, int32_t &audioOutRight) {
       const int renderMix = reverbMix;
-      // Thread-safe lazy initialization with mutex (dual-core platforms)
-      if (!reverbInitiated) {
-        #if IS_ESP32()
-          extern SemaphoreHandle_t audioInitMutex;
-          if (audioInitMutex != NULL && xSemaphoreTake(audioInitMutex, portMAX_DELAY)) {
-            if (!reverbInitiated) {
-              initReverb(reverbSize);
-            }
-            xSemaphoreGive(audioInitMutex);
-          } else {
-            initReverb(reverbSize);
-          }
-        #elif IS_RP2040()
-          extern mutex_t picoAudioInitMutex;
-          extern bool picoMutexInitialized;
-          if (picoMutexInitialized) {
-            mutex_enter_blocking(&picoAudioInitMutex);
-            if (!reverbInitiated) {
-              initReverb(reverbSize);
-            }
-            mutex_exit(&picoAudioInitMutex);
-          } else {
-            initReverb(reverbSize);
-          }
-        #else
-          initReverb(reverbSize);
-        #endif
-      }
+      if (!reverbInitiated) ensureStereoReverb();
 
       // Preserve the smoothed output between reverb evaluations.
       audioOutLeft = reverbInterpSmoothL;
@@ -1087,29 +1037,7 @@ class FX {
         allpass2.setFeedbackLevel(0.79);
         reverb2Initiated = true;
       }
-      if (!reverbInitiated) {
-        #if IS_ESP32()
-          extern SemaphoreHandle_t audioInitMutex;
-          if (audioInitMutex != NULL && xSemaphoreTake(audioInitMutex, portMAX_DELAY)) {
-            if (!reverbInitiated) initReverb(reverbSize);
-            xSemaphoreGive(audioInitMutex);
-          } else {
-            initReverb(reverbSize);
-          }
-        #elif IS_RP2040()
-          extern mutex_t picoAudioInitMutex;
-          extern bool picoMutexInitialized;
-          if (picoMutexInitialized) {
-            mutex_enter_blocking(&picoAudioInitMutex);
-            if (!reverbInitiated) initReverb(reverbSize);
-            mutex_exit(&picoAudioInitMutex);
-          } else {
-            initReverb(reverbSize);
-          }
-        #else
-          initReverb(reverbSize);
-        #endif
-      }
+      if (!reverbInitiated) ensureStereoReverb();
       // Allpass and reverb state belong to the same renderer.
       audioOutLeft = reverb2SmoothL;
       audioOutRight = reverb2SmoothR;
@@ -1240,15 +1168,11 @@ class FX {
      */
     inline bool initPVerb() {
       if (!pVerbBuffer) {
-        #if IS_ESP32()
-        pVerbBuffer = M16MemoryDetail::allocateDspInt16(16384, "Plinky reverb");
-        #endif
-        if (!pVerbBuffer) {
-          pVerbBuffer = new(std::nothrow) int16_t[16384];
-        }
+        pVerbBuffer = M16MemoryDetail::allocateEffectSamples(16384, "Plinky reverb");
         if (!pVerbBuffer) return false;
+      } else {
+        memset(pVerbBuffer, 0, 16384 * sizeof(int16_t));
       }
-      for (int i = 0; i < 16384; ++i) pVerbBuffer[i] = 0;
       pVerbPos = 0;
       pVerbFeedback = 0;
       pVerbLpf = pVerbLpf2 = pVerbDc = 0.0f;
@@ -1400,6 +1324,7 @@ class FX {
       if (!chorusInitiated) {
         initChorus();
       }
+      if (!chorusLfoTable) return clip16(audioIn);
       int16_t result = 0;
       float chorusLfoVal = chorusLfo.next() * MAX_16_INV;
       chorusDelay.setTime(chorusDelayTime + chorusLfoVal * chorusLfoWidth);
@@ -1423,6 +1348,11 @@ class FX {
       // set up first time called
       if (!chorusInitiated) {
         initChorus();
+      }
+      if (!chorusLfoTable) {
+        audioOutLeft = audioInLeft;
+        audioOutRight = audioInRight;
+        return;
       }
       // The delay lines use separate triangle oscillators sharing one table.
       // The right modulation is inverted, while a small rate offset prevents
@@ -1459,6 +1389,11 @@ class FX {
     inline void chorusStereoUnlocked(int32_t audioInLeft, int32_t audioInRight,
                                      int32_t &audioOutLeft, int32_t &audioOutRight) {
       if (!chorusInitiated) initChorus();
+      if (!chorusLfoTable) {
+        audioOutLeft = audioInLeft;
+        audioOutRight = audioInRight;
+        return;
+      }
       float chorusLfoVal = chorusLfo.nextUnlocked() * MAX_16_INV;
       float chorusLfoVal2 = chorusLfo2.nextUnlocked() * MAX_16_INV;
       chorusDelay.setTime(chorusDelayTime + chorusLfoVal * chorusLfoWidth);
@@ -1758,7 +1693,6 @@ class FX {
     int32_t revD1, revD2, revD3, revD4, revP1, revP2, revP3, revP4, revP5, revP6, revM3, revM4, revM5, revM6;
     int32_t revWetL = 0, revWetR = 0;
     int16_t * shapeTable = nullptr;
-    bool shapeTableHeapAllocation = false;
     int shapeTableSize = 0;
     float waveShaperStepInc = MAX_16 * 2.0 * TABLE_SIZE_INV;
     float waveShaperStepIncInv;
@@ -1774,7 +1708,7 @@ class FX {
     int chorusMixDelay = 800; // 0 - 1024
     int chorusMixNorm = 731; // normalization factor to prevent clipping (1024 * 1024 / (600 + 800))
     float chorusFeedback = 0.4; // 0.0 to 1.0
-    int16_t * chorusLfoTable;
+    int16_t * chorusLfoTable = nullptr;
     Osc chorusLfo, chorusLfo2;
     Del chorusDelay, chorusDelay2;
     All allpass1, allpass2;
@@ -1875,18 +1809,35 @@ class FX {
     bool prepareShapeTable(int size) {
       if (size <= 0) return false;
       if (shapeTable && shapeTableSize == size) return true;
-      #if IS_ESP32()
-        if (shapeTableHeapAllocation) free(shapeTable);
-        else delete[] shapeTable;
-        shapeTable = M16MemoryDetail::allocateDspInt16((size_t)size);
-        shapeTableHeapAllocation = shapeTable != nullptr;
-        if (!shapeTable) shapeTable = new(std::nothrow) int16_t[size];
-      #else
-        delete[] shapeTable;
-        shapeTable = new(std::nothrow) int16_t[size];
-      #endif
+      free(shapeTable);
+      shapeTable = M16MemoryDetail::allocateEffectSamples(size);
       shapeTableSize = shapeTable ? size : 0;
       return shapeTable != nullptr;
+    }
+
+    // Keep first-use locking outside the per-sample stereo processing paths.
+    void ensureStereoReverb() {
+      #if IS_ESP32()
+        extern SemaphoreHandle_t audioInitMutex;
+        if (audioInitMutex != NULL && xSemaphoreTake(audioInitMutex, portMAX_DELAY)) {
+          if (!reverbInitiated) initReverb(reverbSize);
+          xSemaphoreGive(audioInitMutex);
+        } else {
+          initReverb(reverbSize);
+        }
+      #elif IS_RP2040()
+        extern mutex_t picoAudioInitMutex;
+        extern bool picoMutexInitialized;
+        if (picoMutexInitialized) {
+          mutex_enter_blocking(&picoAudioInitMutex);
+          if (!reverbInitiated) initReverb(reverbSize);
+          mutex_exit(&picoAudioInitMutex);
+        } else {
+          initReverb(reverbSize);
+        }
+      #else
+        initReverb(reverbSize);
+      #endif
     }
 
     /** Set the reverb params */
@@ -1899,13 +1850,8 @@ class FX {
       if (revBuf1 && revBuf2 && revBuf3 && revBuf4) return true;
       // One allocation makes publication all-or-nothing. No partially allocated
       // fast path can be selected if PSRAM/internal heap is exhausted.
-      int16_t* storage = nullptr;
-      #if IS_ESP32()
-      storage = M16MemoryDetail::allocateDspInt16(REV_BUF_SIZE * 4, "reverb buffers");
-      #endif
-      if (!storage) storage = new(std::nothrow) int16_t[REV_BUF_SIZE * 4]();
+      int16_t* storage = M16MemoryDetail::allocateEffectSamples(REV_BUF_SIZE * 4, "reverb buffers");
       if (!storage) return false;
-      memset(storage, 0, REV_BUF_SIZE * 4 * sizeof(int16_t));
       revBuf1 = storage;
       revBuf2 = storage + REV_BUF_SIZE;
       revBuf3 = storage + REV_BUF_SIZE * 2;
@@ -2167,24 +2113,26 @@ class FX {
     }
 
     void initChorus() {
-      #if IS_ESP32()
-        // Prefer internal RAM for a small LFO table; otherwise try PSRAM
-        chorusLfoTable = M16MemoryDetail::allocateDspInt16(FULL_TABLE_SIZE, "chorus LFO");
-        if (!chorusLfoTable) {
-          chorusLfoTable = new int16_t[FULL_TABLE_SIZE];
-          Serial.println("Chorus LFO in regular RAM");
-        }
-      #else
-        chorusLfoTable = new int16_t[FULL_TABLE_SIZE];
-      #endif
+      chorusLfoTable = M16MemoryDetail::allocateEffectSamples(FULL_TABLE_SIZE, "chorus LFO");
+      // Both channels allow 40 ms plus 3 ms modulation and Del's 1 ms margin.
+      if (chorusLfoTable) {
+        chorusDelay.setMaxDelayTime(44);
+        chorusDelay2.setMaxDelayTime(44);
+      }
+      if (!chorusLfoTable || !chorusDelay.getBufferLength() || !chorusDelay2.getBufferLength()) {
+        free(chorusLfoTable);
+        chorusLfoTable = nullptr;
+        chorusDelay.setMaxDelayTime(0);
+        chorusDelay2.setMaxDelayTime(0);
+        chorusInitiated = true; // Bypass without retrying allocation every sample.
+        return;
+      }
       Osc::triGen(chorusLfoTable); // shared triangle LFO for both delay lines
       chorusLfo.setTable(chorusLfoTable);
       chorusLfo2.setTable(chorusLfoTable);
       chorusLfo.setPhase(0.0f);
       chorusLfo2.setPhase(0.0f);
       applyChorusLfoRates();
-      chorusDelay.setMaxDelayTime(chorusDelayTime + 3);
-      chorusDelay2.setMaxDelayTime(chorusDelayTime2 + 3);
       setChorusFeedback(chorusFeedback);
       chorusInitiated = true;
     }
