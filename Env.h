@@ -556,7 +556,9 @@ class Env {
       // read the audio clock or evaluate its curve on every sample.
       if (renderState == 0 && (updateIntervalFrames == 0 ||
           (updateCurrentQ8 == 0 && updateTargetQ8 == 0))) {
-        envVal.store(0, std::memory_order_relaxed);
+        // Clear a transient setValue() override without rewriting idle voices.
+        if (envVal.load(std::memory_order_relaxed) != 0)
+          envVal.store(0, std::memory_order_relaxed);
         return 0;
       }
       #endif
@@ -588,7 +590,8 @@ class Env {
         updateLastFrame = frame;
       }
       if ((int32_t)(frame - updateNextFrame) >= 0) {
-        const uint16_t target = evaluateAt(frame, sustainScale, decayRate, releaseRate, trackReleaseRate);
+        // Only publish the interpolated level, never the future target.
+        const uint16_t target = evaluateAt(frame, sustainScale, decayRate, releaseRate, trackReleaseRate, false);
         updateTargetQ8 = (int32_t)target << 8;
         updateRemaining = updateIntervalFrames;
         updateStepQ8 = (updateTargetQ8 - updateCurrentQ8) / (int32_t)updateRemaining;
@@ -611,7 +614,8 @@ class Env {
     __attribute__((noinline))
     #endif
     uint16_t evaluateAt(uint32_t frameNow, float sustainScale = 1.0f,
-                       float decayRate = 1.0f, float releaseRate = 1.0f, bool trackReleaseRate = false) {
+                       float decayRate = 1.0f, float releaseRate = 1.0f, bool trackReleaseRate = false,
+                       bool publishLevel = true) {
       uint32_t envelopeStartFrame;
 
       // Begin the note on the first frame that actually evaluates it, rather
@@ -640,23 +644,7 @@ class Env {
       #endif
 
       const uint16_t peak = JIT_MAX_ENV_LEVEL;
-      const uint16_t currentSustain = sustainLevel;
-      const uint16_t evaluatedSustainLevel = sustainScale == 1.0f
-          ? currentSustain
-          : static_cast<uint16_t>(fminf(JIT_MAX_ENV_LEVEL,
-                                        currentSustain * fmaxf(0.0f, sustainScale)));
-      const float evaluatedInvDecaySamples = invDecaySamples * decayRate;
       const float evaluatedInvReleaseSamples = invReleaseSamples * releaseRate;
-      uint16_t attackScaleQ12;
-      #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      attackScaleQ12 = attackScaleQ12Value.load(std::memory_order_relaxed);
-      #else
-      attackScaleQ12 = attackScaleQ12Value;
-      #endif
-      const float evaluatedAttackSamples = attackScaleQ12 == 4096
-          ? attackSamples : attackSamples * (attackScaleQ12 * (1.0f / 4096.0f));
-      const float evaluatedInvAttackSamples = attackScaleQ12 == 4096
-          ? invAttackSamples : invAttackSamples * (4096.0f / attackScaleQ12);
       uint16_t currVal;
 
       if (currState == 0) {
@@ -696,6 +684,16 @@ class Env {
             elapsed -= (uint32_t)resetTransitionSamples;
           }
 
+        uint16_t attackScaleQ12;
+        #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
+        attackScaleQ12 = attackScaleQ12Value.load(std::memory_order_relaxed);
+        #else
+        attackScaleQ12 = attackScaleQ12Value;
+        #endif
+        const float evaluatedAttackSamples = attackScaleQ12 == 4096
+            ? attackSamples : attackSamples * (attackScaleQ12 * (1.0f / 4096.0f));
+        const float evaluatedInvAttackSamples = attackScaleQ12 == 4096
+            ? invAttackSamples : invAttackSamples * (4096.0f / attackScaleQ12);
         if (evaluatedAttackSamples > 0.0f && elapsed < (uint32_t)evaluatedAttackSamples) {
           // Attack interpolated from attackStartLevel for click-free retrigger.
           // attackCurve blends linear (0) with quadratic ease-out (1).
@@ -711,6 +709,12 @@ class Env {
         }
         else {
           uint32_t decayElapsed = elapsed - (uint32_t)(evaluatedAttackSamples + holdSamples);
+          const uint16_t currentSustain = sustainLevel;
+          const uint16_t evaluatedSustainLevel = sustainScale == 1.0f
+              ? currentSustain
+              : static_cast<uint16_t>(fminf(JIT_MAX_ENV_LEVEL,
+                                            currentSustain * fmaxf(0.0f, sustainScale)));
+          const float evaluatedInvDecaySamples = invDecaySamples * decayRate;
           if (evaluatedSustainLevel > 0) {
             // AHDSR: decay peak -> sustain, then hold sustain until note-off.
             if (decaySamples > 0.0f) {
@@ -757,12 +761,14 @@ class Env {
       }
 
       #if defined(ESP32) || defined(ESP_PLATFORM) || defined(ARDUINO_ARCH_RP2040)
-      renderState = currState;
-      envState.store(currState, std::memory_order_relaxed);
-      envVal.store(currVal, std::memory_order_relaxed);
+      if (currState != renderState) {
+        renderState = currState;
+        envState.store(currState, std::memory_order_relaxed);
+      }
+      if (publishLevel) envVal.store(currVal, std::memory_order_relaxed);
       #else
       envState = currState;
-      envVal = currVal;
+      if (publishLevel) envVal = currVal;
       #endif
       return currVal;
     }
