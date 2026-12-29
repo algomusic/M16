@@ -64,6 +64,28 @@ public:
     /** Return the configured T60 decay time in milliseconds. */
     float getDecay() const { return decayMs; }
 
+    /** Apply a brief pitch offset from a prepared copy with matching tuning
+     * and decay. Call at control intervals on the audio owner. Supports
+     * +/- one octave, limiting the shifted frequency to 45% of sample rate.
+     * A ratio of 1 restores the original coefficients exactly.
+     */
+    inline void setTransientPitch(const Modal& base, float ratio) {
+        if (!enabled || !base.enabled) return;
+        const float rate = base.coefficientSampleRate;
+        const float shifted = fminf(base.frequencyHz * ratio, 0.45f * rate);
+        // Evaluate the half angle, then double it for an accurate octave sweep.
+        const float half = (shifted - base.frequencyHz) * (3.141592653589793f / rate);
+        const float squared = half * half;
+        const float sine = half * (1.0f - squared * (1.0f / 6.0f - squared *
+                           (1.0f / 120.0f - squared / 5040.0f)));
+        const float cosine = 1.0f - squared * (0.5f - squared *
+                             (1.0f / 24.0f - squared / 720.0f));
+        const float c = cosine * cosine - sine * sine;
+        const float s = 2.0f * sine * cosine;
+        rotationReal = base.rotationReal * c - base.rotationImaginary * s;
+        rotationImaginary = base.rotationImaginary * c + base.rotationReal * s;
+    }
+
     /** Stop the current ringing immediately, retaining tuning and decay settings. */
     void reset() { realState = imaginaryState = 0.0f; }
 
