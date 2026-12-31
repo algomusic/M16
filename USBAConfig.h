@@ -1,0 +1,27 @@
+// Optional build-wide TinyUSB audio configuration for Arduino-Pico.
+// Apply with --build-property 'build.extra_flags=-include /absolute/path/USBAConfig.h'
+// Must reach both core and sketch compilation. Select USB Stack Adafruit TinyUSB.
+#ifndef M16_USBA_CONFIG_H_
+#define M16_USBA_CONFIG_H_
+#if defined(ARDUINO_ARCH_RP2040)
+#define CFG_TUD_AUDIO 1
+#define CFG_TUD_AUDIO_FUNC_1_DESC_LEN 173
+#define CFG_TUD_AUDIO_FUNC_1_N_AS_INT 2
+#define CFG_TUD_AUDIO_FUNC_1_CTRL_BUF_SZ 64
+#define CFG_TUD_AUDIO_FUNC_1_MAX_SAMPLE_RATE 48000
+#define CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX 2
+#define CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX 2
+#define CFG_TUD_AUDIO_FUNC_1_N_FORMATS 1
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_1_N_BYTES_PER_SAMPLE_TX 2
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_TX 16
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_1_N_BYTES_PER_SAMPLE_RX 2
+#define CFG_TUD_AUDIO_FUNC_1_FORMAT_1_RESOLUTION_RX 16
+#define CFG_TUD_AUDIO_ENABLE_EP_IN 1
+#define CFG_TUD_AUDIO_ENABLE_EP_OUT 1
+#define CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP 0
+#define CFG_TUD_AUDIO_FUNC_1_EP_IN_SZ_MAX 196
+#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX 196
+#define CFG_TUD_AUDIO_FUNC_1_EP_IN_SW_BUF_SZ 784
+#define CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ 784
+#endif
+#endif
